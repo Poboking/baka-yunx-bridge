@@ -109,6 +109,9 @@ internal class BakaRpcService {
         statuses.forEach { (id, state) ->
             array.put(JSONObject().put("id", id).put("status", state))
         }
+        // 启动器已知但本助手尚未支持的平台也要回一项 unavailable：
+        // 否则启动器按默认「disconnected」显示，会给出一个点了必然失败的「登录」按钮。
+        array.put(JSONObject().put("id", "aliyun").put("status", "unavailable"))
         JSONObject().put("providers", array)
     }
 
