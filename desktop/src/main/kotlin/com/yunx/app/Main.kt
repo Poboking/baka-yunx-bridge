@@ -32,6 +32,21 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 // 关掉「退出时弹原生 Error 对话框」这个默认行为（见 application{} 里的 windowErrorHandler）
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 fun main(args: Array<String>) {
+    // 伴随进程模式（--baka-rpc）：不建主窗口、不抢单实例，stdout 只留给协议行。
+    // 必须在 AppContext.init() 之前改道 System.out，否则日志 println 会污染协议。
+    if (args.contains("--baka-rpc")) {
+        val protocolOut = java.io.FileOutputStream(java.io.FileDescriptor.out)
+        System.setOut(
+            java.io.PrintStream(
+                java.io.FileOutputStream(java.io.FileDescriptor.err),
+                true,
+                Charsets.UTF_8.name()
+            )
+        )
+        AppContext.init()
+        com.yunx.app.rpc.runBakaRpcMode(protocolOut)
+        return
+    }
     // 渲染后端：默认 OPENGL（GPU 渲染，动画流畅且文字清晰，2026-09-05 用户实测确认）。
     // 实测数据（125% DPI）：SOFTWARE 每帧 CPU 光栅化约 130 万像素，设置/下载页持续交互只有
     // ~10 FPS 且 UI 线程饱和；DIRECT3D 动画流畅但文字灰度发虚且 hinting 调节无效；

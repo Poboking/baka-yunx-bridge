@@ -1,0 +1,146 @@
+package com.yunx.app.rpc
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.awt.ComposePanel
+import androidx.compose.foundation.layout.fillMaxSize
+import com.yunx.app.ui.GlobalSnackbarHost
+import com.yunx.app.ui.jcef.JcefHolder
+import com.yunx.app.ui.login.BaiduLoginScreen
+import com.yunx.app.ui.login.Pan123LoginScreen
+import com.yunx.app.ui.login.QuarkLoginScreen
+import com.yunx.app.ui.login.UCLoginScreen
+import com.yunx.app.ui.theme.ComposeEmptyActivityTheme
+import com.yunx.app.ui.viewmodel.BaiduAccountViewModel
+import com.yunx.app.ui.viewmodel.Pan123AccountViewModel
+import com.yunx.app.ui.viewmodel.QuarkAccountViewModel
+import com.yunx.app.ui.viewmodel.UCAccountViewModel
+import com.yunx.app.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.swing.JFrame
+import javax.swing.SwingUtilities
+
+/**
+ * `--baka-rpc` 模式下的登录窗口：复用上游各网盘自带的 Compose 登录页（JCEF 登录面板 + 加密落库），
+ * 但不启动主界面、不注册托盘、不产生任何 stdout 输出。
+ *
+ * 用 Swing `JFrame` + `ComposePanel` 而不是 `application {}`：一个伴随进程可能被多次调用 `connect`，
+ * `application` 生命周期只适合单次运行。
+ */
+internal object BakaRpcLogin {
+
+    private const val JCEF_WARMUP_MS = 20_000L
+
+    suspend fun show(provider: String, service: BakaRpcService, timeoutMs: Long): Boolean {
+        // 夸克 / UC / 百度优先走内嵌 Chromium 登录；等它就绪后再开窗，避免先闪一下粘贴 Cookie 教程。
+        // 初始化失败或超时也继续打开，由上游登录页自动落到粘贴 Cookie 兜底。
+        if (provider == "quark" || provider == "uc" || provider == "baidu") {
+            JcefHolder.initInBackground()
+            val deadline = System.nanoTime() + JCEF_WARMUP_MS * 1_000_000L
+            while (!JcefHolder.isAvailable() && JcefHolder.initFailure == null && System.nanoTime() < deadline) {
+                delay(200)
+            }
+        }
+
+        val result = CompletableDeferred<Boolean>()
+        val finished = AtomicBoolean(false)
+        var frameRef: JFrame? = null
+
+        fun finish(ok: Boolean) {
+            if (finished.compareAndSet(false, true)) {
+                result.complete(ok)
+                val frame = frameRef
+                if (frame != null) {
+                    SwingUtilities.invokeLater { runCatching { frame.dispose() } }
+                }
+            }
+        }
+
+        SwingUtilities.invokeLater {
+            try {
+                val frame = JFrame(windowTitle(provider))
+                frameRef = frame
+                frame.defaultCloseOperation = JFrame.DO_NOTHING_ON_CLOSE
+                frame.addWindowListener(object : WindowAdapter() {
+                    override fun windowClosing(e: WindowEvent?) = finish(false)
+                })
+                val panel = ComposePanel()
+                panel.setContent {
+                    ComposeEmptyActivityTheme {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            LoginContent(
+                                provider = provider,
+                                service = service,
+                                onBack = { finish(false) },
+                                onSaved = { finish(true) }
+                            )
+                            GlobalSnackbarHost()
+                        }
+                    }
+                }
+                frame.contentPane.add(panel)
+                frame.setSize(1050, 780)
+                frame.setLocationRelativeTo(null)
+                frame.isVisible = true
+                frame.toFront()
+                frame.requestFocus()
+            } catch (t: Throwable) {
+                runCatching { Log.e("BakaRpc", "打开登录窗口失败: ${t.javaClass.name}") }
+                finish(false)
+            }
+        }
+
+        val ok = withTimeoutOrNull(timeoutMs) { result.await() } ?: false
+        if (!ok) finish(false)
+        // 等待 EDT 处理完窗口释放，避免下一个请求进来时还残留旧窗口
+        withContext(Dispatchers.Main) { delay(50) }
+        return ok
+    }
+
+    private fun windowTitle(provider: String): String = when (provider) {
+        "quark" -> "云析 - 夸克网盘登录"
+        "uc" -> "云析 - UC 网盘登录"
+        "baidu" -> "云析 - 百度网盘登录"
+        "pan123" -> "云析 - 123 云盘登录"
+        else -> "云析 - 网盘登录"
+    }
+
+    @Composable
+    private fun LoginContent(
+        provider: String,
+        service: BakaRpcService,
+        onBack: () -> Unit,
+        onSaved: () -> Unit
+    ) {
+        when (provider) {
+            "quark" -> {
+                val vm = remember { QuarkAccountViewModel(service.quarkAccountRepository) }
+                QuarkLoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
+            }
+
+            "uc" -> {
+                val vm = remember { UCAccountViewModel(service.ucAccountRepository) }
+                UCLoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
+            }
+
+            "baidu" -> {
+                val vm = remember { BaiduAccountViewModel(service.baiduAccountRepository) }
+                BaiduLoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
+            }
+
+            "pan123" -> {
+                val vm = remember { Pan123AccountViewModel(service.pan123AccountRepository) }
+                Pan123LoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
+            }
+        }
+    }
+}
