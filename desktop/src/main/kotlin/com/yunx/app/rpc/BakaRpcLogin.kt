@@ -20,6 +20,7 @@ import com.yunx.app.ui.viewmodel.UCAccountViewModel
 import com.yunx.app.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -99,10 +100,14 @@ internal object BakaRpcLogin {
             }
         }
 
-        val ok = withTimeoutOrNull(timeoutMs) { result.await() } ?: false
-        if (!ok) finish(false)
-        // 等待 EDT 处理完窗口释放，避免下一个请求进来时还残留旧窗口
-        withContext(Dispatchers.Main) { delay(50) }
+        val ok = try {
+            withTimeoutOrNull(timeoutMs) { result.await() } ?: false
+        } finally {
+            // 超时、协程被取消（宿主关闭 stdin）或异常都必须把窗口关掉，不能让登录窗留在桌面上。
+            finish(false)
+            // 等待 EDT 处理完窗口释放，避免下一个请求进来时还残留旧窗口；取消路径也要等完。
+            runCatching { withContext(NonCancellable + Dispatchers.Main) { delay(50) } }
+        }
         return ok
     }
 

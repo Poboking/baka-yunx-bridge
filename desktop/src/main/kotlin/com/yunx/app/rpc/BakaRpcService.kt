@@ -1,6 +1,7 @@
 package com.yunx.app.rpc
 
 import com.yunx.app.APP_VERSION
+import com.yunx.app.AppContext
 import com.yunx.app.data.db.AppDatabase
 import com.yunx.app.data.network.BaiduApi
 import com.yunx.app.data.network.BaiduConstants
@@ -34,6 +35,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /**
  * `--baka-rpc` 的业务层：把主启动器的 `hello / status / connect / resolve / direct / cleanup`
@@ -80,14 +82,28 @@ internal class BakaRpcService {
         val files: Map<String, ShareFile>
     )
 
-    private data class PendingCleanup(
-        val provider: String,
-        val dirFid: String,
-        val credential: String
-    )
-
     private val resolvedShares = LinkedHashMap<String, ResolvedShare>()
-    private val pendingCleanups = ArrayList<PendingCleanup>()
+
+    /** 待清理的云端临时目录：登记即落盘（见 [PendingCleanupStore]），清理完成才移除。 */
+    private val cleanupStore: PendingCleanupStore by lazy {
+        PendingCleanupStore(File(AppContext.filesDir, "pending-cleanups.json"))
+    }
+    private val pendingCleanups = LinkedHashMap<String, PendingCleanup>()
+    private var pendingLoaded = false
+
+    private fun ensurePendingLoaded() {
+        if (pendingLoaded) return
+        pendingLoaded = true
+        for (item in cleanupStore.load()) {
+            pendingCleanups["${item.provider}|${item.dirFid}"] = item
+        }
+    }
+
+    private fun registerPendingCleanup(provider: String, dirFid: String) {
+        ensurePendingLoaded()
+        pendingCleanups["$provider|$dirFid"] = PendingCleanup(provider, dirFid)
+        cleanupStore.save(pendingCleanups.values.toList())
+    }
 
     suspend fun dispatch(op: String, body: JSONObject): JSONObject = when (op) {
         "hello" -> BakaRpcProtocol.helloFields(APP_VERSION)
@@ -304,7 +320,7 @@ internal class BakaRpcService {
                 .getShareDownloadLink(share.session, file, credential, false)
                 .getOrElse { throw it }
             link.cleanupDirFid?.takeIf { it.isNotBlank() }?.let { dirFid ->
-                pendingCleanups.add(PendingCleanup("quark", dirFid, credential))
+                registerPendingCleanup("quark", dirFid)
             }
             return link
         }
@@ -368,20 +384,30 @@ internal class BakaRpcService {
     // ---------- cleanup ----------
 
     private suspend fun cleanup(): JSONObject {
-        val items = pendingCleanups.toList()
-        pendingCleanups.clear()
-        for (item in items) {
-            runCatching {
+        ensurePendingLoaded()
+        for (item in pendingCleanups.values.toList()) {
+            val key = "${item.provider}|${item.dirFid}"
+            // 凭证现场从账号仓库取（不落盘、不把过期 cookie 留在队列里）；拿不到就先留着，
+            // 等用户重新登录后的下一次 cleanup 再清。
+            val credential = runCatching { freshCredential(item.provider) }.getOrNull()
+            if (credential.isNullOrBlank()) continue
+            try {
                 when (item.provider) {
-                    "quark" -> quarkResolveRepository.cleanupTempDir(item.dirFid, item.credential)
-                    "uc" -> ucResolveRepository.cleanupTempDir(item.dirFid, item.credential)
-                    "baidu" -> baiduResolveRepository.cleanupTempDir(item.dirFid, item.credential)
-                    "pan123" -> pan123ResolveRepository.cleanupTempDir(item.dirFid, item.credential)
+                    "quark" -> quarkResolveRepository.cleanupTempDir(item.dirFid, credential)
+                    "uc" -> ucResolveRepository.cleanupTempDir(item.dirFid, credential)
+                    "baidu" -> baiduResolveRepository.cleanupTempDir(item.dirFid, credential)
+                    "pan123" -> pan123ResolveRepository.cleanupTempDir(item.dirFid, credential)
                 }
-            }.onFailure {
+            } catch (e: CancellationException) {
+                // 退出/超时取消：条目保持在磁盘队列里，下次继续清。
+                throw e
+            } catch (_: Throwable) {
                 // 清理失败不阻断主流程，也不能把凭证写进日志。
                 runCatching { Log.w("BakaRpc", "cleanup 失败: provider=${item.provider}") }
             }
+            // 尝试已返回才从队列移除并落盘：清理中途被硬杀时条目仍在，下次会重试。
+            pendingCleanups.remove(key)
+            cleanupStore.save(pendingCleanups.values.toList())
         }
         return JSONObject()
     }
