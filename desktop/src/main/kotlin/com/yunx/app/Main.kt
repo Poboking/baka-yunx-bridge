@@ -27,6 +27,7 @@ import com.yunx.app.util.TrayManager
 import com.yunx.app.util.Win32PopupMenu
 import com.yunx.app.util.WindowFx
 import androidx.compose.ui.graphics.toComposeImageBitmap
+import kotlin.system.exitProcess
 
 // WindowExceptionHandler 在 Compose 1.7 仍标注为实验 API；本项目锁 1.7.3，用它是为了
 // 关掉「退出时弹原生 Error 对话框」这个默认行为（见 application{} 里的 windowErrorHandler）
@@ -45,7 +46,9 @@ fun main(args: Array<String>) {
         )
         AppContext.init()
         com.yunx.app.rpc.runBakaRpcMode(protocolOut)
-        return
+        // 协议 EOF 即生命周期终点：runBakaRpcMode 已 checkpoint 数据库并释放 JCEF，
+        // 这里显式结束进程，不让可能残留的非守护线程拖住宿主退出。
+        exitProcess(0)
     }
     // 渲染后端：默认 OPENGL（GPU 渲染，动画流畅且文字清晰，2026-09-05 用户实测确认）。
     // 实测数据（125% DPI）：SOFTWARE 每帧 CPU 光栅化约 130 万像素，设置/下载页持续交互只有

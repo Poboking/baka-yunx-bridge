@@ -7,6 +7,8 @@
 // 3. 检测到应用主窗口后交叉淡出：闪屏淡出 + 应用窗口通过 WS_EX_LAYERED 由透明渐入，
 //    实现无缝衔接
 // 4. 固定读取 app\YunX-Desktop.cfg（不跟随 exe 名）→ 支持任意重命名；全程宽字符 API → 兼容中文路径
+// 5. 无界面入口（--baka-rpc 伴随进程协议 / --jcef-smoke 诊断冒烟）：不建闪屏、不初始化 WinForms，
+//    错误只写 stderr —— 无界面模式没有主窗口，闪屏会滞留到 45 秒超时，模态框会卡死协议
 //
 // 由打包脚本用 csc 编译为 winexe（无控制台窗口），并内嵌应用图标。
 
@@ -28,6 +30,8 @@ namespace YunXDesktop
         static readonly List<string> classpath = new List<string>();
         static SplashForm splash;
         static int exitCode = 1;
+        // 无界面模式：不创建任何窗口（含启动闪屏），错误只写 stderr
+        static bool headless;
         // JVM 是否已退出：供闪屏交叉淡出线程轮询（替代原先的 Process.HasExited）
         static volatile bool jvmExited;
 
@@ -50,12 +54,16 @@ namespace YunXDesktop
         [STAThread]
         static int Main(string[] args)
         {
+            // 无界面模式必须在建任何窗口之前分流：启动闪屏只为 GUI 冷启动而存在，
+            // 它要等本进程出现可见主窗口才淡出，而 --baka-rpc 永不建主窗口，
+            // 若走 GUI 路径闪屏会一直挂在屏幕上直到 45 秒超时。
+            headless = Array.IndexOf(args, "--baka-rpc") >= 0
+                || Array.IndexOf(args, "--jcef-smoke") >= 0;
+            if (headless)
+                return RunJava(args, false);
+
             try { SetProcessDPIAware(); } catch { }
             Application.EnableVisualStyles();
-
-            // 诊断冒烟模式：无 UI、无闪屏
-            if (Array.IndexOf(args, "--jcef-smoke") >= 0)
-                return RunJava(args, false);
 
             // 启动闪屏跑在主线程消息循环；JVM 创建与窗口检测在后台线程
             // 配色跟随应用里「设置 → 主题与外观 → 深色模式」（跟随系统 / 浅色 / 深色）
@@ -360,6 +368,12 @@ namespace YunXDesktop
 
         static void Fail(string msg)
         {
+            if (headless)
+            {
+                // 无界面模式：宿主不开控制台，stderr 会进伴随进程的诊断尾行；绝不弹模态框。
+                try { Console.Error.WriteLine("YunX-Desktop: " + msg.Replace("\r", " ").Replace("\n", " ")); } catch { }
+                return;
+            }
             try
             {
                 MessageBox.Show(msg, "云析 YunX-Desktop", MessageBoxButtons.OK, MessageBoxIcon.Error);
