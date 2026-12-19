@@ -262,7 +262,7 @@ suspend fun listShare(surl: String, sekey: String, dir: String, cookie: String, 
         val body = "fsidlist=%5B%22$fsId%22%5D&path=${urlEncode(toDir)}"
         // verify 响应会 Set-Cookie: BDCLND=<randsk>，transfer 必须携带（分享验证标识），
         // 缺失会 errno=2；BDCLND 值即 sekey（randsk），手动补齐
-        val authCookie = if (cookie.contains("BDCLND=")) cookie else "$cookie; BDCLND=$sekey"
+        val authCookie = withBdclnd(cookie, sekey)
         val request = Request.Builder()
             .url(url)
             .header("Cookie", authCookie)
@@ -282,6 +282,160 @@ suspend fun listShare(surl: String, sekey: String, dir: String, cookie: String, 
         val pathNew = first?.optString("to")?.takeIf { it.isNotBlank() }
             ?: "$toDir/"
         BaiduTransferResult(fsId = fsIdNew, path = pathNew)
+    }
+
+    /**
+     * 免转存获取分享文件直链（`share/tplconfig` 取 sign/timestamp → `api/sharedownload`）。
+     *
+     * 部分账号被百度限制「分享转存」（transfer 返回 errno=9013 hit black uid share transfer），
+     * 但分享直下接口仍可用；只在转存链路失败时作为兜底，不改变原有主路径。
+     */
+    suspend fun getShareDlink(
+        surl: String,
+        shareId: String,
+        uk: String,
+        sekey: String,
+        fsId: String,
+        cookie: String
+    ): String = withContext(Dispatchers.IO) {
+        val authCookie = withBdclnd(cookie, sekey)
+        val bdstoken = getBdstoken(cookie).orEmpty()
+        // 风控账号带 BDUSS/STOKEN 调 tplconfig 会报 9019（账号环境存在风险）；
+        // 分享签名参数本身允许匿名获取，只用 BDCLND + BAIDUID 请求可绕开账号风控。
+        val baiduId = cookieValue(cookie, "BAIDUID")
+        val anonCookie = buildString {
+            if (sekey.isNotBlank()) append("BDCLND=$sekey")
+            if (baiduId.isNotBlank()) {
+                if (isNotEmpty()) append("; ")
+                append("BAIDUID=$baiduId")
+            }
+        }
+        val (sign, timestamp, jsToken) = try {
+            fetchShareSignViaTplConfig(surl, shareId, uk, anonCookie.ifBlank { authCookie }, "")
+        } catch (error: BaiduApiException) {
+            try {
+                fetchShareSignViaTplConfig(surl, shareId, uk, authCookie, bdstoken)
+            } catch (_: BaiduApiException) {
+                val fromPage = fetchShareSignFromPage(surl, authCookie)?.let { (s, t) -> Triple(s, t, "") }
+                if (fromPage != null) fromPage else throw error
+            }
+        }
+        val url = "https://pan.baidu.com/api/sharedownload" +
+            "?sign=${urlEncode(sign)}&timestamp=$timestamp&bdstoken=${urlEncode(bdstoken)}" +
+            "&channel=chunlei&clienttype=0&web=1&app_id=${BaiduConstants.APP_ID}" +
+            (if (jsToken.isNotBlank()) "&jsToken=${urlEncode(jsToken)}" else "")
+        // extra.sekey 必须是解码后的 randsk；verify 返回的是 URL 编码形式，直接塞进 JSON 会 errno=118。
+        val decodedSekey = runCatching { java.net.URLDecoder.decode(sekey, "UTF-8") }.getOrDefault(sekey)
+        val extra = JSONObject().put("sekey", decodedSekey).toString()
+        val body = "encrypt=0&product=share&primaryid=${urlEncode(shareId)}&uk=${urlEncode(uk)}" +
+            "&fid_list=${urlEncode("""["$fsId"]""")}&extra=${urlEncode(extra)}"
+        val request = Request.Builder()
+            .url(url)
+            .header("Cookie", anonCookie.ifBlank { authCookie })
+            .header("User-Agent", BaiduConstants.UA_WEB)
+            .header("Origin", "https://pan.baidu.com")
+            .header("Referer", "https://pan.baidu.com/s/1$surl")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+            .post(body.toRequestBody(formMediaType))
+            .build()
+        // sharedownload 的 sign 与请求 Cookie 绑定：匿名签名必须配匿名 Cookie；
+        // 若匿名 Cookie 被风控，再用登录 Cookie 重新取签名/请求兜底。
+        var json = executeJson(request)
+        if (json.optInt("errno") != 0 && anonCookie.isNotBlank()) {
+            val withLogin = request.newBuilder().header("Cookie", authCookie).build()
+            val logged = executeJson(withLogin)
+            if (logged.optInt("errno") == 0) json = logged
+        }
+        checkErrno(json, "获取分享直链失败")
+        val list = json.optJSONArray("list")
+        val first = list?.optJSONObject(0)
+        val dlink = first?.optString("dlink")?.takeIf { it.isNotBlank() }
+            ?: json.optString("dlink").takeIf { it.isNotBlank() }
+            ?: throw BaiduApiException("获取分享直链失败：未返回下载地址")
+        dlink
+    }
+
+    /** 同一条登录 Cookie 里可能残留旧分享的 BDCLND，必须替换成当前分享的 sekey。 */
+    private fun cookieValue(cookie: String, name: String): String =
+        cookie.split(';').map { it.trim() }.firstOrNull { it.startsWith("$name=") }?.substringAfter('=').orEmpty()
+
+    private fun logIdOf(cookie: String): String =
+        runCatching {
+            val raw = cookieValue(cookie, "BAIDUID").takeIf { it.isNotBlank() } ?: return@runCatching ""
+            java.util.Base64.getEncoder().encodeToString(raw.toByteArray(Charsets.UTF_8))
+        }.getOrDefault("")
+
+    private fun withBdclnd(cookie: String, sekey: String): String {
+        if (sekey.isBlank()) return cookie
+        val cleaned = Regex("(?:^|;\\s*)BDCLND=[^;]*").replace(cookie, "").trim().trimStart(';').trim()
+        return if (cleaned.isEmpty()) "BDCLND=$sekey" else "$cleaned; BDCLND=$sekey"
+    }
+
+    private suspend fun fetchShareSignViaTplConfig(
+        surl: String,
+        shareId: String,
+        uk: String,
+        authCookie: String,
+        bdstoken: String
+    ): Triple<String, Long, String> {
+        val configUrl = "https://pan.baidu.com/share/tplconfig" +
+            "?surl=${urlEncode("1$surl")}&shareid=${urlEncode(shareId)}&uk=${urlEncode(uk)}" +
+            "&fields=sign,timestamp,jsToken&view_mode=1" +
+            "&channel=chunlei&web=1&clienttype=0&app_id=${BaiduConstants.APP_ID}" +
+            (if (bdstoken.isNotBlank()) "&bdstoken=${urlEncode(bdstoken)}" else "") +
+            "&logid=${urlEncode(logIdOf(authCookie))}"
+        val configRequest = Request.Builder()
+            .url(configUrl)
+            .header("Cookie", authCookie)
+            .header("User-Agent", BaiduConstants.UA_WEB)
+            .header("Referer", "https://pan.baidu.com/s/1$surl")
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Accept", "application/json, text/plain, */*")
+            .get()
+            .build()
+        val configJson = executeJson(configRequest)
+        checkErrno(configJson, "获取分享下载参数失败")
+        val payload = configJson.optJSONObject("result") ?: configJson.optJSONObject("data") ?: configJson
+        val sign = payload.optString("sign").takeIf { it.isNotBlank() }
+            ?: throw BaiduApiException("获取分享下载参数失败：缺少 sign")
+        val timestamp = payload.optString("timestamp").toLongOrNull()?.takeIf { it > 0 }
+            ?: payload.optLong("timestamp").takeIf { it > 0 }
+            ?: throw BaiduApiException("获取分享下载参数失败：缺少 timestamp")
+        val jsToken = payload.optString("jsToken").takeIf { it.isNotBlank() } ?: ""
+        return Triple(sign, timestamp, jsToken)
+    }
+
+    /** 部分账号调 tplconfig 会被判「环境存在风险」，退回到分享页 HTML 里的 yunData.SIGN/TIMESTAMP。 */
+    private suspend fun fetchShareSignFromPage(surl: String, authCookie: String): Pair<String, Long>? {
+        return runCatching {
+            val candidates = listOf("https://pan.baidu.com/s/1$surl", "https://pan.baidu.com/s/$surl")
+            var html = ""
+            for (pageUrl in candidates) {
+                val request = Request.Builder()
+                    .url(pageUrl)
+                    .header("Cookie", authCookie)
+                    .header("User-Agent", BaiduConstants.UA_WEB)
+                    .header("Referer", "https://pan.baidu.com/")
+                    .get()
+                    .build()
+                val (code, bodyText) = clientProvider().newCall(request).execute().use { response ->
+                    response.code to response.body?.string().orEmpty()
+                }
+                if (code == 200 && bodyText.isNotBlank()) {
+                    html = bodyText
+                    break
+                }
+            }
+            if (html.isBlank()) return@runCatching null
+            val sign = Regex("""yunData\.SIGN\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
+                ?: Regex("""(?i)\bsign\s*[:=]\s*"([a-f0-9]{20,})"""").find(html)?.groupValues?.get(1)
+            val timestamp = Regex("""yunData\.TIMESTAMP\s*=\s*"?(\d{10,})""").find(html)?.groupValues?.get(1)?.toLongOrNull()
+                ?: Regex("""(?i)\btimestamp\s*[:=]\s*"?(\d{10,})""").find(html)?.groupValues?.get(1)?.toLongOrNull()
+            if (sign == null || timestamp == null) {
+                null
+            } else sign to timestamp
+        }.getOrNull()
     }
 
     // ---------- 下载直链 ----------

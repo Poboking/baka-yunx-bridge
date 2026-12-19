@@ -178,6 +178,48 @@ internal class BakaRpcService {
 
     // ---------- resolve ----------
 
+    /**
+     * 递归展开分享目录树，返回全部文件（含子目录里的文件）。
+     * 网盘游戏资源经常整包放在多层文件夹里，只列根目录会让启动器以为「没有可下载的文件」；
+     * 对不可达的子目录降级跳过，不因单个坏目录让整条分享解析失败。
+     */
+    private suspend fun collectShareFiles(
+        repo: ShareResolveRepository,
+        session: ShareSession,
+        provider: String,
+        credential: String,
+        shareUrl: String
+    ): List<ShareFile> {
+        val rootFid = defaultRootFid(provider)
+        val root = repo.listFiles(session, rootFid, credential).getOrElse { throw it }
+        val result = LinkedHashMap<String, ShareFile>()
+        val queue = ArrayDeque<Pair<String, Int>>()
+        val seenDirs = HashSet<String>()
+        fun absorb(files: List<ShareFile>, depth: Int) {
+            for (file in files) {
+                val key = file.fid.ifBlank { "${file.pdirFid}/${file.fname}" }
+                result.putIfAbsent(key, file)
+                if (file.isdir && depth < MAX_RESOLVE_DEPTH && seenDirs.size < MAX_RESOLVE_FOLDERS) {
+                    if (seenDirs.add(file.fid)) queue.add(file.fid to (depth + 1))
+                }
+            }
+        }
+        absorb(root, 0)
+        while (queue.isNotEmpty() && result.size < MAX_RESOLVE_FILES) {
+            val (dirFid, depth) = queue.removeFirst()
+            val children = repo.listFiles(session, dirFid, credential).getOrNull() ?: continue
+            absorb(children, depth)
+        }
+        if (result.isEmpty()) {
+            throw RpcException(
+                RpcCodes.PARSE_FAILED,
+                "分享里没有可下载的文件",
+                "provider=$provider url=${LogRedactor.url(shareUrl)}"
+            )
+        }
+        return result.values.toList()
+    }
+
     private suspend fun resolve(body: JSONObject): JSONObject {
         val provider = requireProvider(body.stringOrNull("provider"))
         val shareUrl = body.stringOrNull("shareUrl")
@@ -188,7 +230,7 @@ internal class BakaRpcService {
 
         val repo = resolveRepository(provider)
         val session = repo.createSession(shareUrl, passcode, credential).getOrElse { throw it }
-        val files = repo.listFiles(session, defaultRootFid(provider), credential).getOrElse { throw it }
+        val files = collectShareFiles(repo, session, provider, credential, shareUrl)
         rememberShare(provider, shareUrl, session, files)
 
         val entries = JSONArray()
@@ -292,7 +334,7 @@ internal class BakaRpcService {
             requirePlatformMatch(provider, shareUrl)
             val repo = resolveRepository(provider)
             val session = repo.createSession(shareUrl, null, credential).getOrElse { throw it }
-            val files = repo.listFiles(session, defaultRootFid(provider), credential).getOrElse { throw it }
+            val files = collectShareFiles(repo, session, provider, credential, shareUrl)
             val share = rememberShare(provider, shareUrl, session, files)
             if (share.files.containsKey(entryId)) return share
         }
@@ -428,6 +470,9 @@ internal class BakaRpcService {
         const val CONNECT_TIMEOUT_MS = 300_000L
         const val STATUS_VALIDATE_TIMEOUT_MS = 6_000L
         const val MAX_CACHED_SHARES = 16
+        const val MAX_RESOLVE_DEPTH = 5
+        const val MAX_RESOLVE_FOLDERS = 40
+        const val MAX_RESOLVE_FILES = 2_000
     }
 }
 
