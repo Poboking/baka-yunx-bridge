@@ -26,6 +26,7 @@ internal object RpcCodes {
     const val AUTH_REQUIRED = "NETDISK_AUTH_REQUIRED"
     const val SHARE_EXPIRED = "NETDISK_SHARE_EXPIRED"
     const val RATE_LIMITED = "NETDISK_RATE_LIMITED"
+    const val DOWNLOAD_BLOCKED = "NETDISK_DOWNLOAD_BLOCKED"
     const val PARSE_FAILED = "NETDISK_PARSE_FAILED"
     const val SIDECAR_UNAVAILABLE = "NETDISK_SIDECAR_UNAVAILABLE"
     const val SIDECAR_VERSION = "NETDISK_SIDECAR_VERSION"
@@ -102,12 +103,15 @@ internal object BakaRpcProtocol {
         val raw = throwable.message?.takeIf { it.isNotBlank() } ?: throwable.javaClass.simpleName
         val lower = raw.lowercase()
         val code = when {
+            // 「user is not authorized, hitcode:106」也含 unauthorized，必须先于登录失效判定。
+            DOWNLOAD_BLOCKED_HINTS.any { lower.contains(it) } -> RpcCodes.DOWNLOAD_BLOCKED
             AUTH_HINTS.any { lower.contains(it) } -> RpcCodes.AUTH_REQUIRED
             SHARE_EXPIRED_HINTS.any { lower.contains(it) } -> RpcCodes.SHARE_EXPIRED
             RATE_HINTS.any { lower.contains(it) } -> RpcCodes.RATE_LIMITED
             else -> RpcCodes.PARSE_FAILED
         }
         val message = when (code) {
+            RpcCodes.DOWNLOAD_BLOCKED -> "网盘账号下载受限，请稍后重试或更换账号"
             RpcCodes.AUTH_REQUIRED -> "请先登录网盘账号"
             RpcCodes.SHARE_EXPIRED -> "分享链接已失效"
             RpcCodes.RATE_LIMITED -> "请求过于频繁，请稍后再试"
@@ -119,6 +123,21 @@ internal object BakaRpcProtocol {
             detail = sanitizeDetail("${throwable.javaClass.simpleName}: $raw")
         )
     }
+
+    /**
+     * 网盘侧对账号/分享的下载限制，不是链接解析失败也不是登录失效：
+     * 百度 PCS 31326 hitcode（账号被限流/风控）、sharedownload errno 118 违规操作、转存黑名单 9013/9019。
+     */
+    private val DOWNLOAD_BLOCKED_HINTS = listOf(
+        "hitcode",
+        "user is not authorized",
+        "errno=31326",
+        "违规操作",
+        "black uid",
+        "errno=118",
+        "errno=9013",
+        "errno=9019"
+    )
 
     private val AUTH_HINTS = listOf(
         "请先登录",
