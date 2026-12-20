@@ -6,6 +6,8 @@ import com.yunx.app.data.network.ShareLinkParser
 import com.yunx.app.data.network.model.DownloadLink
 import com.yunx.app.data.network.model.ShareFile
 import com.yunx.app.data.network.model.ShareSession
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 /**
  * 百度分享解析仓库：verify 拿 sekey → xpan/share 列文件 → 转存临时目录（自动创建，失败回退根目录）→ locatedownload 拿 appall 高速链 → 立即删除临时转存。
@@ -128,7 +130,8 @@ class BaiduResolveRepository(private val api: BaiduApi) : ShareResolveRepository
         val located = try {
             api.locateDownload(moved.path, cookie)
         } finally {
-            deleteTransferred(moved.path, cookie)
+            // 取消也是一次失败会话：用 NonCancellable 保证删除请求真的发出，不然超时/取消照样留转存。
+            withContext(NonCancellable) { deleteTransferred(moved.path, cookie) }
         }
         DownloadLink(
             fid = moved.fsId,
