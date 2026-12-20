@@ -126,7 +126,8 @@ internal object BakaRpcProtocol {
 
     /**
      * 网盘侧对账号/分享的下载限制，不是链接解析失败也不是登录失效：
-     * 百度 PCS 31326 hitcode（账号被限流/风控）、sharedownload errno 118 违规操作、转存黑名单 9013/9019。
+     * 百度 PCS 31326 hitcode（账号被限流/风控）、违规操作文案、转存黑名单 9013/9019。
+     * 不放裸 errno 编号（如 errno=118），避免和其他网盘的同号错误串味。
      */
     private val DOWNLOAD_BLOCKED_HINTS = listOf(
         "hitcode",
@@ -134,7 +135,6 @@ internal object BakaRpcProtocol {
         "errno=31326",
         "违规操作",
         "black uid",
-        "errno=118",
         "errno=9013",
         "errno=9019"
     )
