@@ -2,21 +2,37 @@ package com.yunx.app.rpc
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.ComposePanel
 import androidx.compose.foundation.layout.fillMaxSize
 import com.yunx.app.ui.GlobalSnackbarHost
+import com.yunx.app.ui.SnackbarController
 import com.yunx.app.ui.jcef.JcefHolder
 import com.yunx.app.ui.login.BaiduLoginScreen
+import com.yunx.app.ui.login.C139LoginScreen
+import com.yunx.app.ui.login.GuangYaLoginScreen
+import com.yunx.app.ui.login.ILanzouLoginScreen
+import com.yunx.app.ui.login.Pan115LoginScreen
 import com.yunx.app.ui.login.Pan123LoginScreen
 import com.yunx.app.ui.login.QuarkLoginScreen
 import com.yunx.app.ui.login.UCLoginScreen
+import com.yunx.app.ui.login.XunleiLoginScreen
+import com.yunx.app.ui.login.XunleiVerifyWebViewScreen
+import com.yunx.app.ui.login.XunleiWebLoginScreen
 import com.yunx.app.ui.theme.ComposeEmptyActivityTheme
 import com.yunx.app.ui.viewmodel.BaiduAccountViewModel
+import com.yunx.app.ui.viewmodel.C139AccountViewModel
+import com.yunx.app.ui.viewmodel.GuangYaAccountViewModel
+import com.yunx.app.ui.viewmodel.ILanzouAccountViewModel
+import com.yunx.app.ui.viewmodel.Pan115AccountViewModel
 import com.yunx.app.ui.viewmodel.Pan123AccountViewModel
 import com.yunx.app.ui.viewmodel.QuarkAccountViewModel
 import com.yunx.app.ui.viewmodel.UCAccountViewModel
+import com.yunx.app.ui.viewmodel.XunleiAccountViewModel
 import com.yunx.app.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -40,11 +56,12 @@ import javax.swing.SwingUtilities
 internal object BakaRpcLogin {
 
     private const val JCEF_WARMUP_MS = 20_000L
+    private val JCEF_LOGIN_PROVIDERS = setOf("quark", "uc", "baidu", "c139", "pan115")
 
     suspend fun show(provider: String, service: BakaRpcService, timeoutMs: Long): Boolean {
         // 夸克 / UC / 百度优先走内嵌 Chromium 登录；等它就绪后再开窗，避免先闪一下粘贴 Cookie 教程。
         // 初始化失败或超时也继续打开，由上游登录页自动落到粘贴 Cookie 兜底。
-        if (provider == "quark" || provider == "uc" || provider == "baidu") {
+        if (provider in JCEF_LOGIN_PROVIDERS) {
             JcefHolder.initInBackground()
             val deadline = System.nanoTime() + JCEF_WARMUP_MS * 1_000_000L
             while (!JcefHolder.isAvailable() && JcefHolder.initFailure == null && System.nanoTime() < deadline) {
@@ -116,6 +133,11 @@ internal object BakaRpcLogin {
         "uc" -> "云析 - UC 网盘登录"
         "baidu" -> "云析 - 百度网盘登录"
         "pan123" -> "云析 - 123 云盘登录"
+        "xunlei" -> "云析 - 迅雷网盘登录"
+        "c139" -> "云析 - 139 云盘登录"
+        "pan115" -> "云析 - 115 网盘登录"
+        "guangya" -> "云析 - 光鸭云盘登录"
+        "ilanzou" -> "云析 - 蓝奏云优享版登录"
         else -> "云析 - 网盘登录"
     }
 
@@ -145,6 +167,67 @@ internal object BakaRpcLogin {
             "pan123" -> {
                 val vm = remember { Pan123AccountViewModel(service.pan123AccountRepository) }
                 Pan123LoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
+            }
+
+            "xunlei" -> {
+                val vm = remember { XunleiAccountViewModel(service.xunleiAccountRepository) }
+                var mode by remember { mutableStateOf("normal") }
+                var verifyUrl by remember { mutableStateOf("") }
+                var verifyDeviceId by remember { mutableStateOf("") }
+                when (mode) {
+                    "web" -> XunleiWebLoginScreen(
+                        viewModel = vm,
+                        onBack = { mode = "normal" },
+                        onSaved = onSaved
+                    )
+
+                    "verify" -> XunleiVerifyWebViewScreen(
+                        verifyUrl = verifyUrl,
+                        deviceId = verifyDeviceId,
+                        onResult = { success, _ ->
+                            mode = "normal"
+                            if (success) {
+                                SnackbarController.show("验证完成，正在自动登录…")
+                                vm.retryLoginAfterVerify()
+                            } else {
+                                SnackbarController.show("验证未完成，请重试")
+                            }
+                        },
+                        onBack = { mode = "normal" }
+                    )
+
+                    else -> XunleiLoginScreen(
+                        viewModel = vm,
+                        onBack = onBack,
+                        onSaved = onSaved,
+                        onVerify = { url, deviceId ->
+                            verifyUrl = url
+                            verifyDeviceId = deviceId
+                            mode = "verify"
+                        },
+                        onWebLogin = { mode = "web" }
+                    )
+                }
+            }
+
+            "c139" -> {
+                val vm = remember { C139AccountViewModel(service.c139AccountRepository) }
+                C139LoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
+            }
+
+            "pan115" -> {
+                val vm = remember { Pan115AccountViewModel(service.pan115AccountRepository) }
+                Pan115LoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
+            }
+
+            "guangya" -> {
+                val vm = remember { GuangYaAccountViewModel(service.guangyaAccountRepository) }
+                GuangYaLoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
+            }
+
+            "ilanzou" -> {
+                val vm = remember { ILanzouAccountViewModel(service.ilanzouAccountRepository) }
+                ILanzouLoginScreen(viewModel = vm, onBack = onBack, onSaved = onSaved)
             }
         }
     }

@@ -5,6 +5,14 @@ import com.yunx.app.AppContext
 import com.yunx.app.data.db.AppDatabase
 import com.yunx.app.data.network.BaiduApi
 import com.yunx.app.data.network.BaiduConstants
+import com.yunx.app.data.network.C139Api
+import com.yunx.app.data.network.C139Constants
+import com.yunx.app.data.network.GuangYaApi
+import com.yunx.app.data.network.GuangYaConstants
+import com.yunx.app.data.network.ILanzouApi
+import com.yunx.app.data.network.ILanzouConstants
+import com.yunx.app.data.network.Pan115Api
+import com.yunx.app.data.network.Pan115Constants
 import com.yunx.app.data.network.Pan123Api
 import com.yunx.app.data.network.Pan123Constants
 import com.yunx.app.data.network.QuarkApi
@@ -13,11 +21,21 @@ import com.yunx.app.data.network.ShareLinkParser
 import com.yunx.app.data.network.SharePlatform
 import com.yunx.app.data.network.UCApi
 import com.yunx.app.data.network.UCConstants
+import com.yunx.app.data.network.XunleiApi
+import com.yunx.app.data.network.XunleiConstants
 import com.yunx.app.data.network.model.DownloadLink
 import com.yunx.app.data.network.model.ShareFile
 import com.yunx.app.data.network.model.ShareSession
 import com.yunx.app.data.repository.BaiduAccountRepository
 import com.yunx.app.data.repository.BaiduResolveRepository
+import com.yunx.app.data.repository.C139AccountRepository
+import com.yunx.app.data.repository.C139ResolveRepository
+import com.yunx.app.data.repository.GuangYaAccountRepository
+import com.yunx.app.data.repository.GuangYaResolveRepository
+import com.yunx.app.data.repository.ILanzouAccountRepository
+import com.yunx.app.data.repository.ILanzouResolveRepository
+import com.yunx.app.data.repository.Pan115AccountRepository
+import com.yunx.app.data.repository.Pan115ResolveRepository
 import com.yunx.app.data.repository.Pan123AccountRepository
 import com.yunx.app.data.repository.Pan123ResolveRepository
 import com.yunx.app.data.repository.QuarkAccountRepository
@@ -25,6 +43,8 @@ import com.yunx.app.data.repository.QuarkResolveRepository
 import com.yunx.app.data.repository.ShareResolveRepository
 import com.yunx.app.data.repository.UCAccountRepository
 import com.yunx.app.data.repository.UCResolveRepository
+import com.yunx.app.data.repository.XunleiAccountRepository
+import com.yunx.app.data.repository.XunleiResolveRepository
 import com.yunx.app.util.Log
 import com.yunx.app.util.LogRedactor
 import kotlinx.coroutines.CancellationException
@@ -65,6 +85,59 @@ internal class BakaRpcService {
     }
     internal val pan123AccountRepository: Pan123AccountRepository by lazy {
         Pan123AccountRepository(db.pan123AccountDao(), pan123Api)
+    }
+
+    private val xunleiApi: XunleiApi by lazy { XunleiApi() }
+    private val c139Api: C139Api by lazy { C139Api() }
+    private val pan115Api: Pan115Api by lazy { Pan115Api() }
+    private val guangyaApi: GuangYaApi by lazy { GuangYaApi() }
+    private val ilanzouApi: ILanzouApi by lazy { ILanzouApi() }
+    internal val xunleiAccountRepository: XunleiAccountRepository by lazy {
+        XunleiAccountRepository(db.xunleiAccountDao(), xunleiApi)
+    }
+    internal val c139AccountRepository: C139AccountRepository by lazy {
+        C139AccountRepository(db.c139AccountDao())
+    }
+    internal val pan115AccountRepository: Pan115AccountRepository by lazy {
+        Pan115AccountRepository(db.pan115AccountDao(), pan115Api)
+    }
+    internal val guangyaAccountRepository: GuangYaAccountRepository by lazy {
+        GuangYaAccountRepository(db.guangyaAccountDao(), guangyaApi)
+    }
+    internal val ilanzouAccountRepository: ILanzouAccountRepository by lazy {
+        ILanzouAccountRepository(db.ilanzouAccountDao(), ilanzouApi)
+    }
+
+    private val xunleiResolveRepository: XunleiResolveRepository by lazy {
+        XunleiResolveRepository(
+            api = xunleiApi,
+            accountProvider = { xunleiAccountRepository.getAccount()?.accessToken },
+            deviceIdProvider = { xunleiAccountRepository.getAccount()?.deviceId },
+            captchaProvider = { xunleiAccountRepository.getAccount()?.captchaToken },
+            refreshProvider = {
+                val acc = xunleiAccountRepository.getAccount()
+                if (acc == null || acc.refreshToken.isBlank()) null
+                else xunleiApi.refreshToken(acc.refreshToken, acc.deviceId, acc.authType)?.also { (at, nrt) ->
+                    xunleiAccountRepository.updateTokens(at, nrt)
+                }
+            }
+        ).also { repo ->
+            repo.accountByTokenProvider = { token ->
+                xunleiAccountRepository.getAccounts().firstOrNull { it.accessToken == token }
+            }
+        }
+    }
+    private val c139ResolveRepository: C139ResolveRepository by lazy { C139ResolveRepository(c139Api) }
+    private val pan115ResolveRepository: Pan115ResolveRepository by lazy { Pan115ResolveRepository(pan115Api) }
+    private val guangyaResolveRepository: GuangYaResolveRepository by lazy {
+        guangyaApi.deviceIdProvider = { guangyaAccountRepository.cachedDeviceId() }
+        GuangYaResolveRepository(
+            api = guangyaApi,
+            tokenProvider = { guangyaAccountRepository.ensureAccessToken() }
+        )
+    }
+    private val ilanzouResolveRepository: ILanzouResolveRepository by lazy {
+        ILanzouResolveRepository(ilanzouApi, ilanzouAccountRepository)
     }
 
     private val quarkResolveRepository: QuarkResolveRepository by lazy { QuarkResolveRepository(quarkApi) }
@@ -154,6 +227,11 @@ internal class BakaRpcService {
         "uc" -> ucAccountRepository.getAccount() != null
         "baidu" -> baiduAccountRepository.getAccount() != null
         "pan123" -> pan123AccountRepository.getAccount() != null
+        "xunlei" -> xunleiAccountRepository.getAccount() != null
+        "c139" -> c139AccountRepository.getAccount() != null
+        "pan115" -> pan115AccountRepository.getAccount() != null
+        "guangya" -> guangyaAccountRepository.getAccount() != null
+        "ilanzou" -> ilanzouAccountRepository.getAccount() != null
         else -> false
     }
 
@@ -177,6 +255,19 @@ internal class BakaRpcService {
             val token = pan123AccountRepository.getAccount()?.accessToken?.takeIf { it.isNotBlank() } ?: return false
             pan123Api.fetchNickname(token) != null
         }
+
+        "xunlei" -> xunleiAccountRepository.getAccount()?.accessToken?.isNotBlank() == true
+
+        "c139" -> {
+            val account = c139AccountRepository.getAccount() ?: return false
+            account.cookie.isNotBlank() || account.authorization.isNotBlank()
+        }
+
+        "pan115" -> pan115AccountRepository.validate()
+
+        "guangya" -> guangyaAccountRepository.ensureAccessToken() != null
+
+        "ilanzou" -> ilanzouAccountRepository.ensureAppToken() != null
 
         else -> false
     }
@@ -324,12 +415,22 @@ internal class BakaRpcService {
             }
             return link
         }
-        return when (provider) {
-            "uc" -> ucResolveRepository.getShareDownloadLink(share.session, file, credential, false).getOrElse { throw it }
-            "pan123" -> pan123ResolveRepository.getShareDownloadLink(share.session, file, credential, false).getOrElse { throw it }
-            "baidu" -> baiduResolveRepository.getShareDownloadLink(share.session, file, credential, false).getOrElse { throw it }
+        val result: Result<DownloadLink> = when (provider) {
+            "uc" -> ucResolveRepository.getShareDownloadLink(share.session, file, credential, false)
+            "pan123" -> pan123ResolveRepository.getShareDownloadLink(share.session, file, credential, false)
+            "baidu" -> baiduResolveRepository.getShareDownloadLink(share.session, file, credential, false)
+            "xunlei" -> xunleiResolveRepository.getShareDownloadLink(share.session, file, credential, false)
+            "c139" -> c139ResolveRepository.getShareDownloadLink(share.session, file, credential, false)
+            "pan115" -> pan115ResolveRepository.getShareDownloadLink(share.session, file, credential, false)
+            "guangya" -> guangyaResolveRepository.getShareDownloadLink(share.session, file, credential, false)
+            "ilanzou" -> ilanzouResolveRepository.getShareDownloadLink(share.session, file, credential, false)
             else -> throw RpcException(RpcCodes.UNSUPPORTED, "暂不支持这个网盘", "provider=$provider")
         }
+        val link = result.getOrElse { throw it }
+        link.cleanupDirFid?.takeIf { it.isNotBlank() }?.let { dirFid ->
+            registerPendingCleanup(provider, dirFid)
+        }
+        return link
     }
 
     private suspend fun findOrResolveShare(
@@ -397,6 +498,11 @@ internal class BakaRpcService {
                     "uc" -> ucResolveRepository.cleanupTempDir(item.dirFid, credential)
                     "baidu" -> baiduResolveRepository.cleanupTempDir(item.dirFid, credential)
                     "pan123" -> pan123ResolveRepository.cleanupTempDir(item.dirFid, credential)
+                    "xunlei" -> xunleiResolveRepository.cleanupTempDir(item.dirFid, credential)
+                    "c139" -> c139ResolveRepository.cleanupTempDir(item.dirFid, credential)
+                    "pan115" -> pan115ResolveRepository.cleanupTempDir(item.dirFid, credential)
+                    "guangya" -> guangyaResolveRepository.cleanupTempDir(item.dirFid, credential)
+                    "ilanzou" -> ilanzouResolveRepository.cleanupTempDir(item.dirFid, credential)
                 }
             } catch (e: CancellationException) {
                 // 退出/超时取消：条目保持在磁盘队列里，下次继续清。
@@ -439,6 +545,14 @@ internal class BakaRpcService {
         "uc" -> ucAccountRepository.getFreshCookie()
         "baidu" -> baiduAccountRepository.getAccount()?.cookie
         "pan123" -> pan123AccountRepository.getAccount()?.accessToken
+        "xunlei" -> xunleiAccountRepository.getAccount()?.accessToken?.takeIf { it.isNotBlank() }
+        "c139" -> {
+            val account = c139AccountRepository.getAccount() ?: return null
+            account.cookie.takeIf { it.isNotBlank() } ?: account.authorization.takeIf { it.isNotBlank() }
+        }
+        "pan115" -> pan115AccountRepository.getAccount()?.cookie
+        "guangya" -> guangyaAccountRepository.ensureAccessToken()
+        "ilanzou" -> ilanzouAccountRepository.ensureAppToken()
         else -> null
     }
 
@@ -463,6 +577,11 @@ internal class BakaRpcService {
         "uc" -> SharePlatform.UC
         "baidu" -> SharePlatform.BAIDU
         "pan123" -> SharePlatform.PAN123
+        "xunlei" -> SharePlatform.XUNLEI
+        "c139" -> SharePlatform.C139
+        "pan115" -> SharePlatform.PAN115
+        "guangya" -> SharePlatform.GUANGYA
+        "ilanzou" -> SharePlatform.ILANZOU
         else -> null
     }
 
@@ -471,6 +590,11 @@ internal class BakaRpcService {
         "uc" -> ucResolveRepository
         "baidu" -> baiduResolveRepository
         "pan123" -> pan123ResolveRepository
+        "xunlei" -> xunleiResolveRepository
+        "c139" -> c139ResolveRepository
+        "pan115" -> pan115ResolveRepository
+        "guangya" -> guangyaResolveRepository
+        "ilanzou" -> ilanzouResolveRepository
         else -> throw RpcException(RpcCodes.UNSUPPORTED, "暂不支持这个网盘", "provider=$provider")
     }
 
@@ -479,6 +603,11 @@ internal class BakaRpcService {
         "uc" -> UCConstants.DEFAULT_PDIR_FID
         "pan123" -> "0"
         "baidu" -> ""
+        "xunlei" -> "0"
+        "c139" -> "0"
+        "pan115" -> Pan115Constants.ROOT_CID
+        "guangya" -> ""
+        "ilanzou" -> ""
         else -> ""
     }
 
@@ -487,6 +616,11 @@ internal class BakaRpcService {
         "uc" -> "UC 网盘"
         "baidu" -> "百度网盘"
         "pan123" -> "123 云盘"
+        "xunlei" -> "迅雷网盘"
+        "c139" -> "139 云盘"
+        "pan115" -> "115 网盘"
+        "guangya" -> "光鸭云盘"
+        "ilanzou" -> "蓝奏云优享版"
         else -> "网盘"
     }
 
@@ -553,6 +687,31 @@ internal fun buildDownloadHeaders(
                 "Referer" to QuarkConstants.DOWNLOAD_REFERER
             )
         }
+
+        "xunlei" -> linkedMapOf(
+            "User-Agent" to XunleiConstants.APP_UA
+        )
+
+        "c139" -> linkedMapOf(
+            "User-Agent" to C139Constants.PC_UA
+        )
+
+        "pan115" -> linkedMapOf(
+            "Cookie" to Pan115Constants.mergeCookies(credential, guest),
+            "User-Agent" to Pan115Constants.CLIENT_UA,
+            "Referer" to Pan115Constants.DOWNLOAD_REFERER
+        )
+
+        "guangya" -> linkedMapOf(
+            "User-Agent" to GuangYaConstants.WEB_UA,
+            "Referer" to GuangYaConstants.DOWNLOAD_REFERER
+        )
+
+        "ilanzou" -> linkedMapOf(
+            "User-Agent" to ILanzouConstants.WEB_UA,
+            "Referer" to ILanzouConstants.DOWNLOAD_REFERER,
+            "Origin" to ILanzouConstants.DOWNLOAD_ORIGIN
+        )
 
         else -> emptyMap()
     }

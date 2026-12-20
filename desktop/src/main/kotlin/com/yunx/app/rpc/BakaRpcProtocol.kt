@@ -17,7 +17,9 @@ internal const val RPC_PROTOCOL_VERSION = 1
 internal val RPC_KINDS = listOf("yunx")
 
 /** caps 只列出实际实现了 connect / resolve / direct 的登录型网盘，不虚报上游没有的平台。 */
-internal val RPC_CAPS = listOf("quark", "uc", "pan123", "baidu")
+internal val RPC_CAPS = listOf(
+    "quark", "uc", "xunlei", "baidu", "c139", "pan123", "pan115", "guangya", "ilanzou"
+)
 
 internal object RpcCodes {
     const val UNSUPPORTED = "NETDISK_UNSUPPORTED"
