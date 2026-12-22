@@ -1357,17 +1357,26 @@ fun MainScreen(
         DisposableEffect(Unit) {
             BrowserHookController.onAccept = { hook, dir, threads ->
                 scope.launch {
+                    // 浏览器劫持的来源页/直链若命中网盘域名，按网盘平台入队：强制单连接并参与全局串行
+                    val cloudPlatform = DownloadPlatform.cloudPlatformForUrls(
+                        hook.url, hook.pageUrl, hook.referer, hook.rootDomain
+                    )
+                    val effectivePlatform = cloudPlatform ?: DownloadPlatform.BROWSER
+                    val effectiveThreads = if (cloudPlatform != null) 1 else threads
                     downloadManager.enqueue(
                         url = hook.url,
                         fileName = hook.fileName,
                         headers = hook.headers,
                         size = hook.fileSize,
-                        platform = DownloadPlatform.BROWSER,
+                        platform = effectivePlatform,
                         saveDir = dir,
-                        threads = threads
+                        threads = effectiveThreads
                     )
                     currentTab = MainTab.Download
-                    SnackbarController.show("已交给云析下载：${hook.fileName}（$threads 线程）")
+                    SnackbarController.show(
+                        if (cloudPlatform != null) "已交给云析下载：${hook.fileName}（单线程）"
+                        else "已交给云析下载：${hook.fileName}（$threads 线程）"
+                    )
                 }
             }
             onDispose { BrowserHookController.onAccept = null }

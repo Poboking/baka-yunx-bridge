@@ -114,6 +114,49 @@ object GopeedEngine {
     /** 引擎数据根目录 `<dataDir>/gopeed` */
     fun engineDir(): File = File(AppContext.dataDir, DIR_NAME)
 
+    /** 旧版本遗留的网盘引擎任务：网盘已禁止引擎并发下载，下次启动引擎时删除对应引擎侧任务 */
+    private fun obsoleteTasksFile(): File = File(engineDir(), "obsolete_tasks.txt")
+
+    @Synchronized
+    fun quarantineTaskIds(ids: Collection<String>) {
+        val clean = ids.filter { it.isNotBlank() }
+        if (clean.isEmpty()) return
+        val file = obsoleteTasksFile()
+        val existing = runCatching { file.readLines() }.getOrDefault(emptyList()).filter { it.isNotBlank() }
+        val merged = (existing + clean).distinct()
+        runCatching {
+            file.parentFile?.mkdirs()
+            file.writeText(merged.joinToString("\n"))
+        }.onFailure { Log.w(TAG, "记录待清理网盘引擎任务失败：${it.message}") }
+    }
+
+    @Synchronized
+    private fun purgeQuarantinedTasks() {
+        val file = obsoleteTasksFile()
+        if (!file.isFile) return
+        val ids = runCatching { file.readLines() }.getOrDefault(emptyList()).filter { it.isNotBlank() }
+        if (ids.isEmpty()) {
+            runCatching { file.delete() }
+            return
+        }
+        val remaining = ids.filter { id ->
+            runCatching { deleteTask(id) }.fold(
+                onSuccess = { false },
+                onFailure = { e ->
+                    val msg = e.message.orEmpty()
+                    val missing = msg.contains("404") ||
+                        msg.contains("not found", ignoreCase = true) ||
+                        msg.contains("不存在")
+                    if (!missing) Log.w(TAG, "清理旧网盘引擎任务失败：id=$id $msg")
+                    !missing
+                }
+            )
+        }
+        runCatching {
+            if (remaining.isEmpty()) file.delete() else file.writeText(remaining.joinToString("\n"))
+        }
+    }
+
     /** 应用设置（读取「下载线程数 / 代理」用于下发引擎运行配置；Preferences 句柄复用一份） */
     private val settings: SettingsRepository by lazy { SettingsRepository() }
 
@@ -245,6 +288,7 @@ object GopeedEngine {
             }
             runCatching { pidFile().writeText(p.pid().toString()) }
             _state.value = State.RUNNING
+            purgeQuarantinedTasks()
             Log.i(TAG, "引擎已启动：pid=${p.pid()} port=$port 内核版本=${version() ?: "未知"}")
             port
         } catch (e: Exception) {

@@ -16,7 +16,6 @@ import com.yunx.app.data.db.LinkHistoryDao
 import com.yunx.app.data.db.LinkHistoryEntity
 import com.yunx.app.data.download.DownloadManager
 import com.yunx.app.data.download.DownloadPlatform
-import com.yunx.app.data.download.DownloadSource
 import com.yunx.app.data.network.BaiduConstants
 import com.yunx.app.data.network.C139Constants
 import com.yunx.app.data.network.GitHubApi
@@ -125,13 +124,7 @@ class ResolveViewModel(
      * 开启后批量下载会按文件轮换该网盘的不同账号取链，绕开单账号的并发数 / 限速
      * （每个文件仍只用一个账号下载），见 [credentialRotation]。
      */
-    private val multiAccountDownloadProvider: () -> Boolean = { false },
-    /**
-     * 单文件多源分片（实验性 C2）开关：由上层从 SettingsRepository 注入
-     * （工厂侧用 `multiSourceActive()` 判断，已保证 C2 生效时 C1 也开着）。
-     * 开启后同一个文件用多个账号各取一条直链，分片轮流交给不同直链下载，见 [fetchAltLinks]。
-     */
-    private val multiSourceDownloadProvider: () -> Boolean = { false }
+    private val multiAccountDownloadProvider: () -> Boolean = { false }
 ) : ViewModel() {
 
     init {
@@ -147,13 +140,6 @@ class ResolveViewModel(
 
     var downloadLink by mutableStateOf<DownloadLink?>(null)
         private set
-
-    /**
-     * 单文件多源分片（实验性 C2）预取的备选直链（直链 + 该账号凭证）。
-     * 与 [downloadLink] 在同一时刻取回、由紧接着的那次 [startDownload] 消费后清空 ——
-     * 直链签名有时效，不能等用户点「下载」时再去取。
-     */
-    private var pendingAltLinks: List<Pair<DownloadLink, String>> = emptyList()
 
     /** 本次单文件下载的保存目录（空串 = 跟随全局设置）；下载弹窗内可更改 */
     var pendingSaveDir by mutableStateOf("")
@@ -795,36 +781,6 @@ class ResolveViewModel(
             else -> emptyList()
         }.filter { it.isNotBlank() }
         return credentials.ifEmpty { listOf(fallback) }
-    }
-
-    /** 单文件多源分片（实验性 C2）支持的平台：其余平台即使开着 C2 也退回单源 */
-    private val multiSourcePlatforms = setOf(
-        SharePlatform.QUARK,
-        SharePlatform.UC,
-        SharePlatform.XUNLEI,
-        SharePlatform.BAIDU
-    )
-
-    /**
-     * 单文件多源分片（实验性 C2）：对同一个文件再用**其他账号**各取一条直链。
-     *
-     * 只在「C2 生效 + 平台受支持 + 确实还有第二个账号」时才返回非空；任一账号取链失败就跳过它
-     * （多源只是提速手段，少一条照样能把文件下完）。
-     * 返回「直链 + 该账号凭证」成对的数据：下载请求头必须按这个凭证配，不能配主账号的。
-     */
-    private suspend fun fetchAltLinks(
-        file: ShareFile,
-        primaryCredential: String
-    ): List<Pair<DownloadLink, String>> {
-        if (!multiSourceDownloadProvider() || currentPlatform !in multiSourcePlatforms) return emptyList()
-        val s = session ?: return emptyList()
-        return credentialRotation(primaryCredential)
-            .filter { it != primaryCredential }
-            .mapNotNull { credential ->
-                runCatching { resolveShareLink(currentRepo(), s, file, credential).getOrNull() }
-                    .getOrNull()
-                    ?.let { link -> link to credential }
-            }
     }
 
     private fun currentDefaultDirFid(): String = when (currentPlatform) {
@@ -1815,8 +1771,6 @@ class ResolveViewModel(
         viewModelScope.launch {
             downloadLink = null
             downloadError = null
-            // 新一轮取链：上一次预取的多源直链作废（直链签名有时效，不能跨次复用）
-            pendingAltLinks = emptyList()
             isFetchingDownloadLink = true
             try {
                 val s = session
@@ -1845,12 +1799,7 @@ class ResolveViewModel(
                 }
                 // 优先免转存（不往用户网盘里转存）：夸克失败时自动回退到转存取链
                 resolveShareLink(currentRepo(), s, file, quarkCred)
-                    .onSuccess { link ->
-                        downloadLink = link
-                        // 单文件多源分片（实验性 C2）：同一时刻再用其他账号各取一条直链，
-                        // 下载时由内置分片下载器按分片轮流使用（见 DownloadManager 的「多源分片」）
-                        pendingAltLinks = fetchAltLinks(file, quarkCred)
-                    }
+                    .onSuccess { link -> downloadLink = link }
                     .onFailure { downloadError = it.message ?: "获取下载链接失败" }
             } finally {
                 isFetchingDownloadLink = false
@@ -1861,8 +1810,6 @@ class ResolveViewModel(
     fun dismissDownloadDialog() {
         val link = downloadLink
         downloadLink = null
-        // 弹窗没开始下载就关掉：预取的多源直链一并作废（下次取链会重新预取，避免用到过期直链）
-        pendingAltLinks = emptyList()
         pendingSaveDir = ""
         // 弹窗被关闭（用户点关闭，未开始下载）：清理当前平台的云端临时转存，避免残留
         if (link?.cleanupDirFid != null) {
@@ -1883,11 +1830,6 @@ class ResolveViewModel(
         link: DownloadLink,
         credential: String,
         fileName: String = link.filename,
-        /**
-         * 单文件多源分片（实验性 C2）的备选直链（其他账号的直链 + 该账号凭证）；空 = 单源。
-         * 由 [fetchAltLinks] 预取，来自取链弹窗那一次交互，见 [pendingAltLinks]。
-         */
-        altLinks: List<Pair<DownloadLink, String>> = emptyList(),
         /** 任务级保存目录（空串 = 跟随全局设置） */
         saveDir: String = ""
     ) {
@@ -2008,31 +1950,12 @@ class ResolveViewModel(
         // 入队前先记住「哪个平台的仓库 + 哪份凭证」：下载完成时用户可能已经切到别的分享页
         val cleanupRepo = currentRepo()
         val cleanupCredential = credential
-        // 单文件多源分片（实验性 C2）：备选源 = 其他账号的直链 + 「主源那一套请求头、只换 Cookie」。
-        // ★ 当前支持的平台（夸克 / UC / 迅雷 / 百度）下载请求头差异都只有 Cookie 一项
-        //   （迅雷直链头里根本没有 Cookie，直链自带签名），所以这里沿用主源头再换 Cookie 即可；
-        //   将来若给 115（双 Cookie）之类开多源，必须重新评估这一处。
-        val altSources = altLinks.map { (altLink, altCred) ->
-            val url = if (isQuark) {
-                // 夸克每条备选直链同样做一次 CDN 节点优选（原样直链容易 412）
-                QuarkCdn.fastest(altLink.downloadUrl, altCred)
-            } else {
-                altLink.downloadUrl
-            }
-            val headersForAlt = if (headers.containsKey("Cookie")) {
-                headers + ("Cookie" to altCred)
-            } else {
-                headers
-            }
-            DownloadSource(url, headersForAlt)
-        }
         downloadManager.enqueue(
             url = effectiveUrl,
             fileName = fileName,
             headers = headers,
             size = link.size,
             platform = platform,
-            altSources = altSources,
             saveDir = saveDir
         ) {
             // 下载完成（通过 onComplete 回调）：清理网盘临时转存目录；失败/取消不触发
@@ -2130,10 +2053,9 @@ class ResolveViewModel(
         private val githubApi: GitHubApi? = null,
         private val mirrorPrefixProvider: () -> String = { GitHubMirror.activePrefix() },
         private val noSaveDownloadProvider: () -> Boolean = { true },
-        /** 设置仓库：默认直接读偏好，MainScreen 无需改动；多账号 / 多源开关改完即时生效 */
+        /** 设置仓库：默认直接读偏好，MainScreen 无需改动；多账号开关改完即时生效 */
         private val settings: SettingsRepository = SettingsRepository(),
-        private val multiAccountDownloadProvider: () -> Boolean = { settings.multiAccountDownload },
-        private val multiSourceDownloadProvider: () -> Boolean = { settings.multiSourceActive() }
+        private val multiAccountDownloadProvider: () -> Boolean = { settings.multiAccountDownload }
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: KClass<T>, extras: CreationExtras): T {
@@ -2155,8 +2077,7 @@ class ResolveViewModel(
                 githubApi,
                 mirrorPrefixProvider,
                 noSaveDownloadProvider,
-                multiAccountDownloadProvider,
-                multiSourceDownloadProvider
+                multiAccountDownloadProvider
             ) as T
         }
     }

@@ -375,6 +375,12 @@ class DownloadManager(
     private val activeDownloads = java.util.concurrent.atomic.AtomicInteger(0)
 
     /**
+     * 网盘任务全局串行锁：网盘资源不得并发下载，即使多个网盘任务同时入队也只能逐个跑。
+     * 覆盖整个重试循环，重试退避期间同样不释放，避免另一个网盘任务插队造成并发连接。
+     */
+    private val cloudDownloadMutex = Mutex()
+
+    /**
      * 空间守卫：进行中任务的预期缓存体积（taskId → 文件总大小）。
      * 默认同时下载 3 个任务，若每个任务只检查「自己放不放得下」，3 个大文件会同时通过检查、
      * 合计把缓存盘写爆 —— 所以检查时要把它人预计还要写入的字节数一起算上。
@@ -795,7 +801,19 @@ class DownloadManager(
         // P2P 资源（磁力 / ed2k / 本地 .torrent 种子文件）只能交给 Gopeed 引擎（见 p2pBlockReason）；
         // 平台标识同时落库，便于事后区分（ed2k 单列，磁力与种子文件同记 MAGNET）
         val isP2P = P2PLink.matches(url)
-        val taskPlatform = if (isP2P) P2PLink.platformFor(url) else platform
+        val declaredPlatform = if (isP2P) P2PLink.platformFor(url) else platform
+        // 通用/浏览器任务可能拿到网盘直链：按 URL 兜底识别，识别为网盘就按网盘单连接处理
+        val taskPlatform = if (!isP2P && (platform.isBlank() ||
+                platform == DownloadPlatform.GENERIC || platform == DownloadPlatform.BROWSER)
+        ) {
+            DownloadPlatform.cloudPlatformForUrl(url) ?: declaredPlatform
+        } else {
+            declaredPlatform
+        }
+        val isCloud = DownloadPlatform.isCloud(taskPlatform)
+        // 网盘资源一律单连接：丢弃多源备选链与任务级线程覆盖，调用方无法绕过
+        val effectiveAltSources = if (isCloud) emptyList() else altSources
+        val effectiveThreads = if (isCloud) 0 else threads.coerceAtLeast(0)
         // 文件名兜底：空白时从 URL 推导，避免保存时变成时间戳。
         // P2P 走链接/种子文件自带的显示名（元数据到手后再换成真正的资源名，见 completeEngineTask）
         val rawName = fileName.ifBlank {
@@ -818,7 +836,7 @@ class DownloadManager(
                         url = url,
                         fileName = safeName,
                         requestHeadersJson = encodeHeaders(headers),
-                        altSourcesJson = encodeAltSources(altSources),
+                        altSourcesJson = encodeAltSources(effectiveAltSources),
                         platform = taskPlatform,
                         shareUrl = effectiveShareUrl,
                         saveDir = saveDir.trim(),
@@ -830,7 +848,7 @@ class DownloadManager(
                             encodeHeaders(mergeAudioHeaders, "download.mergeAudioHeaders")
                         },
                         motionUrl = motionUrl.trim(),
-                        threads = threads.coerceAtLeast(0)
+                        threads = effectiveThreads
                     )
                 )
             }
@@ -859,7 +877,7 @@ class DownloadManager(
         // DASH 分轨的音轨头与视频轨分开保存（可能属于不同账号），同样用于暂停后恢复
         if (mergeAudioHeaders.isNotEmpty()) taskMergeAudioHeaders[id] = mergeAudioHeaders
         // 备选源（多源分片）同样留在内存里，恢复/续传时不必回查数据库
-        if (altSources.isNotEmpty()) taskAltSources[id] = altSources
+        if (effectiveAltSources.isNotEmpty()) taskAltSources[id] = effectiveAltSources
         if (size > 0) taskSizes[id] = size
         if (fallbackUrl.isNotBlank()) taskFallbackUrls[id] = fallbackUrl
         taskCallbacks[id] = onComplete
@@ -922,7 +940,12 @@ class DownloadManager(
         val task = dao.get(id) ?: return false
         val headers = loadPersistedHeaders(id)
         if (!P2PLink.matches(task.url)) {
-            val valid = runCatching { downloader.getTotalSize(task.url, headers) != null }.getOrDefault(false)
+            val isCloud = DownloadPlatform.isCloud(task.platform)
+            // 网盘直链探测也要排队，避免与正在运行的网盘下载并发请求
+            val check = suspend {
+                runCatching { downloader.getTotalSize(task.url, headers) != null }.getOrDefault(false)
+            }
+            val valid = if (isCloud) cloudDownloadMutex.withLock { check() } else check()
             if (!valid) return false
         }
         // 「重新下载」语义是重头下：旧任务的分片不会再被新任务复用，留着只会继续占缓存
@@ -1201,8 +1224,12 @@ class DownloadManager(
     }
 
     init {
-        // 进程重启后接管历史引擎任务：必要时拉起引擎并继续轮询进度
-        scope.launch { ensureEngineSync() }
+        // 进程重启后接管历史引擎任务：先把旧版本交给引擎的网盘任务摘出来改走内置单连接
+        scope.launch {
+            runCatching { detachLegacyCloudEngineTasks() }
+                .onFailure { Log.w(TAG, "迁移旧网盘引擎任务失败：${it.message}") }
+            ensureEngineSync()
+        }
         // 启动缓存治理（Issue #17）：
         // ① 上次进程没跑完的「下载中 / 等待中」任务实际已停止，改回暂停，避免 UI 一直显示下载中；
         // ② 清掉已完成任务、已删除任务残留的分片目录与合并临时文件 —— 旧实现只在成功回调里删，
@@ -1223,11 +1250,36 @@ class DownloadManager(
     }
 
     /**
-     * 新任务是否交给外部引擎：平台不是 GitHub（引擎无法按镜像回退）、设置里选了 Gopeed、
-     * 且内核已导入。放在 enqueue 末尾统一判断，所有调用点自动生效。
+     * 历史迁移：旧版本允许将网盘任务交给 Gopeed（多连接），现在网盘一律内置单连接。
+     * 摘掉本地 engineTaskId，并把引擎侧旧任务登记到待清理清单，避免之后启动引擎时又被恢复下载。
+     */
+    private suspend fun detachLegacyCloudEngineTasks() {
+        val legacy = dao.listAll().filter {
+            DownloadPlatform.isCloud(it.platform) && it.engineTaskId.isNotBlank()
+        }
+        if (legacy.isEmpty()) return
+        GopeedEngine.quarantineTaskIds(legacy.map { it.engineTaskId })
+        legacy.forEach { task ->
+            runCatching { dao.updateEngineTaskId(task.id, "") }
+                .onSuccess {
+                    DownloadDebugLog.record(
+                        task.id, "改单连接",
+                        "网盘资源禁止并发，已从 Gopeed 引擎切回内置单连接"
+                    )
+                }
+                .onFailure { Log.w(TAG, "清除旧网盘引擎标记失败：id=${task.id} ${it.message}") }
+        }
+    }
+
+    /**
+     * 新任务是否交给外部引擎：平台不是 GitHub（引擎无法按镜像回退）、不是网盘
+     * （网盘禁止并发，强制走内置单连接）、设置里选了 Gopeed，且内核已导入。
+     * 放在 enqueue 末尾统一判断，所有调用点自动生效。
      */
     private fun shouldUseEngine(platform: String): Boolean =
-        platform != DownloadPlatform.GITHUB && engineEnabledProvider() && GopeedEngine.isInstalled()
+        platform != DownloadPlatform.GITHUB &&
+            !DownloadPlatform.isCloud(platform) &&
+            engineEnabledProvider() && GopeedEngine.isInstalled()
 
     /** 引擎落盘基准目录：任务级覆盖优先，否则设置里的自定义下载目录，最后系统「下载」目录 */
     private fun engineBaseDir(saveDirOverride: String? = null): File =
@@ -1238,9 +1290,11 @@ class DownloadManager(
     private fun effectiveSaveDir(task: DownloadTaskEntity): String? =
         task.saveDir.takeIf { it.isNotBlank() } ?: saveDirProvider()
 
-    /** 任务实际使用的分片线程数：任务级覆盖优先（浏览器插件弹窗选择），0 = 跟随平台设置 */
-    private fun threadsFor(task: DownloadTaskEntity): Int =
-        if (task.threads > 0) task.threads else threadProvider(task.platform)
+    /** 任务实际使用的分片线程数：网盘固定 1；其余任务级覆盖优先，0 = 跟随平台设置 */
+    private fun threadsFor(task: DownloadTaskEntity): Int {
+        if (DownloadPlatform.isCloud(task.platform)) return 1
+        return if (task.threads > 0) task.threads else threadProvider(task.platform)
+    }
 
     /** 新建引擎任务（enqueue 的引擎分流入口） */
     private suspend fun startViaEngine(
@@ -1271,6 +1325,12 @@ class DownloadManager(
         //       （曾导致「ed2k 之前能下、现在失败」的回归）。
         val isBt = platform == DownloadPlatform.MAGNET
         val isP2P = isBt || platform == DownloadPlatform.ED2K
+        // 双保险：即使误把网盘任务送进引擎，也只允许 1 条连接
+        val engineConnections = when {
+            isP2P -> 0
+            DownloadPlatform.isCloud(platform) -> 1
+            else -> threadProvider(platform)
+        }
         val engineId = try {
             withContext(Dispatchers.IO) {
                 GopeedEngine.start(base)
@@ -1287,7 +1347,7 @@ class DownloadManager(
                     fileName = if (isBt) "" else name,
                     headers = headers,
                     // 分片并发沿用按平台的线程数设置（映射到引擎的 extra.connections）；BT/ed2k 不吃
-                    connections = if (isP2P) 0 else threadProvider(platform),
+                    connections = engineConnections,
                     label = id.toString(),
                     // 仅 BT 下发 tracker 列表（与全局 customTrackers 双保险）；ed2k 不下发
                     trackers = if (isBt) {
@@ -1315,7 +1375,7 @@ class DownloadManager(
             summary = "engineId=$engineId platform=$platform name=$name"
         )
         Log.i(TAG, "startViaEngine: id=$id engineId=$engineId dest=${engineDestPaths[id]}")
-        DownloadDebugLog.record(id, "引擎任务创建", "engineId=$engineId 平台=$platform 连接数=${if (isP2P) 0 else threadProvider(platform)}")
+        DownloadDebugLog.record(id, "引擎任务创建", "engineId=$engineId 平台=$platform 连接数=$engineConnections")
     }
 
     /** 转发暂停给引擎 */
@@ -1348,6 +1408,21 @@ class DownloadManager(
      */
     private suspend fun dispatchEngineResume(task: DownloadTaskEntity, headers: Map<String, String>) {
         val id = task.id
+        // 网盘资源永久禁止并发：历史任务若被旧版本交给过引擎，摘掉引擎标记并改走内置单连接
+        if (DownloadPlatform.isCloud(task.platform)) {
+            if (task.engineTaskId.isNotBlank()) {
+                val oldEngineId = task.engineTaskId
+                if (GopeedEngine.state.value == GopeedEngine.State.RUNNING) {
+                    runCatching { withContext(Dispatchers.IO) { GopeedEngine.deleteTask(oldEngineId) } }
+                        .onFailure { Log.w(TAG, "删除旧网盘引擎任务失败：$oldEngineId ${it.message}") }
+                } else {
+                    GopeedEngine.quarantineTaskIds(listOf(oldEngineId))
+                }
+                runCatching { dao.updateEngineTaskId(id, "") }
+            }
+            runTaskWithRetry(id, headers)
+            return
+        }
         val isP2P = P2PLink.matches(task.url)
         // 纯 HTTP 且从未交给过引擎：内置下载器即可
         if (!isP2P && task.engineTaskId.isBlank()) {
@@ -1490,7 +1565,9 @@ class DownloadManager(
      */
     private suspend fun engineSyncLoop() {
         while (isTaskActive()) {
-            val syncable = runCatching { dao.listSyncableEngineTasks() }.getOrDefault(emptyList())
+            val syncable = runCatching { dao.listSyncableEngineTasks() }
+                .getOrDefault(emptyList())
+                .filterNot { DownloadPlatform.isCloud(it.platform) }
             if (syncable.isEmpty()) return
             // 引擎没在跑（应用重启 / 手动停过）时按需拉起
             if (GopeedEngine.state.value != GopeedEngine.State.RUNNING) {
@@ -1860,6 +1937,21 @@ class DownloadManager(
      * 同时负责「最大同时下载任务数」并发许可的获取/释放。
      */
     private suspend fun runTaskWithRetry(id: Long, headers: Map<String, String>) {
+        val task = dao.get(id) ?: return
+        if (!DownloadPlatform.isCloud(task.platform)) {
+            runTaskAttempts(id, headers)
+            return
+        }
+        // 网盘全局串行：同一时刻只允许一个网盘任务在任何路径上运行
+        if (task.status == DownloadTaskEntity.STATUS_PAUSED) {
+            dao.updateStatus(id, DownloadTaskEntity.STATUS_PENDING)
+        }
+        cloudDownloadMutex.withLock {
+            runTaskAttempts(id, headers)
+        }
+    }
+
+    private suspend fun runTaskAttempts(id: Long, headers: Map<String, String>) {
         var attempts = 0
         val maxRetries = retryCountProvider().coerceIn(0, 10)
         while (true) {
@@ -1904,6 +1996,7 @@ class DownloadManager(
         // 协程已被取消（暂停/删除）：直接退出，不写状态
         if (!isTaskActive()) return
         var task = dao.get(id) ?: return
+        val isCloudTask = DownloadPlatform.isCloud(task.platform)
         dao.updateStatus(id, DownloadTaskEntity.STATUS_DOWNLOADING)
         taskStartTimes[id] = System.currentTimeMillis()
         Log.d(TAG, "runTask: id=$id fileName=${task.fileName}")
@@ -1962,7 +2055,13 @@ class DownloadManager(
             ?: taskSizes[id]?.takeIf { it > 0 }
         // 实验性直写：优先按任务已记录的模式恢复；新任务再按开关 + 线程数选择。
         // 已存在的直写临时文件是上次暂停/失败留下的，不能因为用户后来关掉开关就丢掉。
+        // 网盘禁止并发：旧版本残留的多线程直写临时文件直接作废，只允许单线程直写或缓存单连接。
         val threadCountForMode = threadsFor(task).coerceAtLeast(1)
+        if (isCloudTask && task.directMode == 2) {
+            if (task.directPart.isNotBlank()) DownloadSaver.deleteDirectPart(task.directPart)
+            dao.updateDirect(id, "", 0)
+            task = task.copy(directPart = "", directMode = 0)
+        }
         if (task.directPart.isNotBlank() &&
             (task.directMode !in 1..2 || !File(task.directPart).isFile)
         ) {
@@ -1971,6 +2070,8 @@ class DownloadManager(
         }
         val directMode = when {
             id in forceCacheMode -> 0
+            isCloudTask && task.directPart.isNotBlank() && task.directMode == 1 -> 1
+            isCloudTask -> if (directWriteSingleProvider()) 1 else 0
             task.directMode in 1..2 && task.directPart.isNotBlank() ->
                 if (task.directMode == 2 && total == null) 0 else task.directMode
             directWriteSingleProvider() && threadCountForMode == 1 -> 1
@@ -2082,7 +2183,7 @@ class DownloadManager(
         // 取到大小后再次检查取消（暂停可能发生在 getTotalSize 期间）
         if (!isTaskActive()) return
 
-        val threadCount = threadsFor(task).coerceAtLeast(1)
+        val threadCount = if (isCloudTask) 1 else threadsFor(task).coerceAtLeast(1)
         val chunkDir = chunkDirOf(id).apply { mkdirs() }
         // 分片级校验：本次运行内记录每个分片下载时算出的摘要，合并时逐片重算比对（下面清空旧分片时会一并清掉）
         val partDigests = ConcurrentHashMap<String, String>()
@@ -2091,31 +2192,39 @@ class DownloadManager(
         // ★ 分片计划：part_$i 按索引命名，但区间由 chunks/total 推导 ⇒ 计划一变旧 part 就错位、不可信。
         //   规则：total 变了（文件被换掉）必须整目录重下；**只是线程数变了则沿用旧计划**，
         //   避免"改一下线程数就把已下载的几 GB 全删掉重下"（这正是"自动重新下载"的来源之一）。
+        //   网盘例外：必须整文件 1 个分片，旧版本的并发分片计划一律作废。
         val storedPlan = planFile.takeIf { it.exists() }?.readText().orEmpty()
         val storedTotal = PLAN_TOTAL.find(storedPlan)?.groupValues?.get(1)?.toLongOrNull()
         val storedChunks = PLAN_CHUNKS.find(storedPlan)?.groupValues?.get(1)?.toIntOrNull()
         val storedMain = PLAN_MAIN.find(storedPlan)?.groupValues?.get(1)?.toIntOrNull()
+        val cloudPlanIsSingle = !isCloudTask || (storedChunks == 1 && storedMain == 1)
         val canReusePlan = storedTotal != null && storedTotal == total &&
             storedChunks != null && storedChunks > 0 &&
-            storedMain != null && storedMain in 1..storedChunks
+            storedMain != null && storedMain in 1..storedChunks &&
+            cloudPlanIsSingle
         val chunkCount: Int
         val mainPoolCount: Int
         if (canReusePlan) {
             chunkCount = storedChunks!!
             mainPoolCount = storedMain!!
-            if (chunkCount != chunkCountFor(total, threadCount)) {
+            if (!isCloudTask && chunkCount != chunkCountFor(total, threadCount)) {
                 Log.i(TAG, "runTask: id=$id 线程数已改，沿用旧分片计划续传（chunks=$chunkCount）")
             }
         } else {
             if (storedPlan.isNotBlank()) {
-                Log.w(TAG, "runTask: id=$id 分片计划不可复用（旧 total=$storedTotal，新 total=$total），清空旧 part 重下")
-                DownloadDebugLog.record(id, "断点失效", "分片计划不可复用（旧 total=$storedTotal，新 total=$total），清空旧分片重下")
+                val reason = if (isCloudTask) {
+                    "网盘资源改为单连接，旧分片计划（chunks=${storedChunks ?: "?"}）作废"
+                } else {
+                    "分片计划不可复用（旧 total=$storedTotal，新 total=$total）"
+                }
+                Log.w(TAG, "runTask: id=$id $reason，清空旧 part 重下")
+                DownloadDebugLog.record(id, "断点失效", "$reason，清空旧分片重下")
                 chunkDir.deleteRecursively()
                 chunkDir.mkdirs()
                 partDigests.clear()   // 旧分片已删，摘要一并作废
             }
-            chunkCount = chunkCountFor(total, threadCount)
-            mainPoolCount = (chunkCount * 0.7).toInt().coerceIn(1, chunkCount) // 主池片数（70%）
+            chunkCount = if (isCloudTask) 1 else chunkCountFor(total, threadCount)
+            mainPoolCount = if (isCloudTask) 1 else (chunkCount * 0.7).toInt().coerceIn(1, chunkCount)
             planFile.writeText("chunks=$chunkCount total=$total main=$mainPoolCount")
         }
         val chunkSize = ceil(total.toDouble() / chunkCount).toLong()
@@ -2130,14 +2239,14 @@ class DownloadManager(
             "分片数=$chunkCount 主池=$mainPoolCount 弹性起点=$elasticStart 单片=$chunkSize " +
                 "线程=$threadCount 沿用旧计划=$canReusePlan"
         )
-        // 有效并发：仅迅雷（CDN 对单文件并发 Range 有阈值，约 8 个，超过会降级 200 整文件）封顶安全上限；
-        // 其他平台保持用户设置的线程数（满并发）
+        // 网盘固定单 worker；其它平台仅迅雷（CDN 对单文件并发 Range 有阈值，约 8 个，超过会降级 200 整文件）
+        // 封顶安全上限，其余保持用户设置的线程数（满并发）
         val isXunlei = headers["User-Agent"]?.contains("xunlei", ignoreCase = true) == true ||
             task.url.contains("xunlei", ignoreCase = true)
-        val effectiveWorkers = if (isXunlei) {
-            min(threadCount, RANGE_WORKERS_CAP).coerceAtLeast(1)
-        } else {
-            threadCount.coerceAtLeast(1)
+        val effectiveWorkers = when {
+            isCloudTask -> 1
+            isXunlei -> min(threadCount, RANGE_WORKERS_CAP).coerceAtLeast(1)
+            else -> threadCount.coerceAtLeast(1)
         }
         // ★ 实际 worker 再钳一道「全进程在飞上限」：真实并行度还受内存预算约束，超出的 worker
         //   只会排队等信号量、白白多占协程与排队 Call；钳掉后吞吐不变（分片盈余仍由任务池 + 弹性区提供）。
@@ -2147,13 +2256,15 @@ class DownloadManager(
             "size=$chunkSize threads=$threadCount effectiveWorkers=$effectiveWorkers " +
             "actualWorkers=$actualWorkers inflightCap=$MAX_INFLIGHT_CHUNKS isXunlei=$isXunlei")
 
-        // ---------- 单文件多源分片（实验性 C2）----------
-        // 同一个文件的多条直链分属不同账号，分片按序号轮流交给不同源（每条直链带着它自己账号的请求头）。
-        // ★ 分片规划一个字节都不动（chunkCount / total / plan.txt 全不变）⇒ 与单源共用同一套断点续传：
-        //   开关该功能只影响「哪条直链下哪一片」，分片区间与文件名不变，已有断点不会失效。
-        // 未开启 / 平台不支持 / 只有一个账号时 sources 只有主源一项，行为与开启前完全一致。
-        val altSources = taskAltSources[id] ?: loadPersistedAltSources(id).also {
-            if (it.isNotEmpty()) taskAltSources[id] = it
+        // ---------- 单文件多源分片（实验性 C2，已对网盘禁用）----------
+        // 网盘资源禁止并发：历史任务残留的备选源一律忽略，只保留主源一条连接。
+        val altSources = if (isCloudTask) {
+            taskAltSources.remove(id)
+            emptyList()
+        } else {
+            taskAltSources[id] ?: loadPersistedAltSources(id).also {
+                if (it.isNotEmpty()) taskAltSources[id] = it
+            }
         }
         val sources = buildList {
             add(DownloadSource(task.url, headers))
@@ -2403,7 +2514,10 @@ class DownloadManager(
                     delay(PREEMPT_TICK_MS)
                     // ★ 慢连接抢占（永久逻辑，勿删）：先刷新瞬时速度，再以本任务的平均单连接速度为参照
                     sampleInflightChunks(inflightChunks)
-                    preemptSlowChunks(id, downloaded.get(), System.currentTimeMillis() - runStartMs, actualWorkers, inflightChunks)
+                    // 网盘禁止并发与频繁重连：单连接不做慢连接抢占，避免触发网盘风控
+                    if (!isCloudTask) {
+                        preemptSlowChunks(id, downloaded.get(), System.currentTimeMillis() - runStartMs, actualWorkers, inflightChunks)
+                    }
                     // 下载调试：网络特征串变化 = 换了网络（切网卡、掉线重连），附完整环境
                     if (DownloadDebugLog.isEnabled()) {
                         val sig = DownloadDebugLog.networkSignature()
@@ -3407,6 +3521,12 @@ class DownloadManager(
         headers: Map<String, String>,
         total: Long
     ) {
+        if (DownloadPlatform.isCloud(task.platform)) {
+            forceCacheMode.add(id)
+            if (task.directPart.isNotBlank()) DownloadSaver.deleteDirectPart(task.directPart)
+            dao.updateDirect(id, "", 0)
+            throw DirectWriteFallbackException("网盘资源禁止多线程直写，已回退单连接")
+        }
         if (total <= 0) throw IllegalStateException("多线程直写需要文件总大小")
         val loc = prepareDirectLocation(id, task)
         if (loc == null) {

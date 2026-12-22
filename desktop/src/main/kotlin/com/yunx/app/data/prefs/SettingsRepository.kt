@@ -16,16 +16,16 @@ class SettingsRepository {
         get() = downloadThreadsFor(DownloadPlatform.GENERIC)
         set(value) = setDownloadThreads(DownloadPlatform.GENERIC, value)
 
-    /** 获取指定平台的下载线程数；迅雷固定 8，其余默认 32、上限 512 */
+    /** 获取指定平台的下载线程数；网盘平台固定 1（禁止并发），其余默认 32、上限 512 */
     fun downloadThreadsFor(platform: String): Int {
-        if (platform == DownloadPlatform.XUNLEI) return XUNLEI_DOWNLOAD_THREADS
+        if (DownloadPlatform.isCloud(platform)) return 1
         return prefs.getInt(prefsKey(platform), DEFAULT_DOWNLOAD_THREADS)
             .coerceIn(1, MAX_DOWNLOAD_THREADS)
     }
 
-    /** 设置指定平台的下载线程数；迅雷不可修改 */
+    /** 设置指定平台的下载线程数；网盘平台不可修改 */
     fun setDownloadThreads(platform: String, value: Int) {
-        if (platform == DownloadPlatform.XUNLEI) return
+        if (DownloadPlatform.isCloud(platform)) return
         prefs.putInt(prefsKey(platform), value.coerceIn(1, MAX_DOWNLOAD_THREADS))
     }
 
@@ -507,30 +507,7 @@ class SettingsRepository {
             prefs.putBoolean("multi_account_download", value)
         }
 
-    /**
-     * 单文件多源分片（**实验性**，代号 C2）：默认关，**依赖 [multiAccountDownload]**。
-     *
-     * 开启后，同一个文件用多个账号各取一条直链，分片轮流交给不同直链下载（真正提速单个大文件）。
-     * 目前只覆盖夸克 / UC / 迅雷；其他平台即使开着也退回单源。
-     * ★ 关掉 C1 时必须一起关掉它（设置页与读取处都按「C1 关 ⇒ C2 无效」处理），
-     *   否则会出现「多账号下载关了、单文件还在多账号取链」的不一致状态。
-     */
-    var multiSourceDownload: Boolean
-        get() = prefs.getBoolean("multi_source_download", false)
-        set(value) {
-            prefs.putBoolean("multi_source_download", value)
-        }
-
-    /** C2 是否真正生效：开关开着且 C1 也开着（C2 依赖 C1，见 [multiSourceDownload]） */
-    fun multiSourceActive(): Boolean = multiAccountDownload && multiSourceDownload
-
-    /** 关闭 C1 时强制关掉 C2（C2 依赖 C1）：设置页切 C1 与读取端都用这一处口径 */
-    fun disableMultiSource() {
-        prefs.putBoolean("multi_source_download", false)
-    }
-
-    /**
-     * 视频预览引擎选择（见「设置 → 引擎管理 → 视频预览引擎」）：
+    /** 视频预览引擎选择（见「设置 → 引擎管理 → 视频预览引擎」）：
      * - [PREVIEW_AUTO]（默认）：能拿到 ffplay 就优先用（真·在线预览），否则回退内置 JavaFX；
      * - [PREVIEW_JAVA_FX]：始终用内置 JavaFX `MediaView`（需先落盘，兼容性最好）；
      * - [PREVIEW_FFPLAY]：强制用 ffplay 子进程（缺失时会提示下载 ffmpeg）。
@@ -566,7 +543,7 @@ class SettingsRepository {
     /**
      * 重置「实验性功能」页全部设置为默认值：
      * HTTP/2 关闭、读缓冲 64KB、慢连接抢占开启（12KB/s、15s）、主页快捷方式关闭、
-     * 多账号下载 / 单文件多源分片关闭。
+     * 多账号下载关闭。
      * 运行时同步（HttpClients.setHttp2Enabled / DownloadTuning.applyFrom）由调用方负责。
      */
     fun resetExperimentalFeatures() {
@@ -579,7 +556,6 @@ class SettingsRepository {
         directWriteMultiThread = DEFAULT_DIRECT_WRITE_MULTI_THREAD
         homeShortcutEnabled = false
         multiAccountDownload = false
-        multiSourceDownload = false
     }
 
     /** 归一化代理模式：非法值一律回退为直连 */
@@ -664,7 +640,6 @@ class SettingsRepository {
 
         const val DEFAULT_DOWNLOAD_THREADS = 32
         const val MAX_DOWNLOAD_THREADS = 512
-        const val XUNLEI_DOWNLOAD_THREADS = 8
         const val DEFAULT_MAX_CONCURRENT_DOWNLOADS = 3
         const val DEFAULT_DOWNLOAD_RETRY_COUNT = 3
         const val DEFAULT_PROXY_PORT = 7890

@@ -147,14 +147,17 @@ private fun BrowserHookDialogContent(req: BrowserBridge.HookRequest) {
     val settings = remember { SettingsRepository() }
     // 记住上次在弹窗里选过的目录；为空 = 跟随「设置 → 储存目录」的全局下载目录
     var saveDir by remember { mutableStateOf(settings.browserHookLastSaveDir) }
+    val cloudPlatform = remember(req.id) {
+        DownloadPlatform.cloudPlatformForUrls(req.url, req.pageUrl, req.referer, req.rootDomain)
+    }
     var threadsText by remember { mutableStateOf("") }
     var threads by remember { mutableStateOf(1) }
     var confirmHigh by remember { mutableStateOf(false) }
 
-    // 每次换一条请求就把控件重置为「跟随设置」的默认值
+    // 每次换一条请求就把控件重置为「跟随设置」的默认值；网盘资源固定单线程
     LaunchedEffect(req.id) {
         saveDir = settings.browserHookLastSaveDir
-        threads = settings.downloadThreadsFor(DownloadPlatform.GENERIC)
+        threads = if (cloudPlatform != null) 1 else settings.downloadThreadsFor(DownloadPlatform.GENERIC)
             .coerceIn(1, SettingsRepository.MAX_DOWNLOAD_THREADS)
         threadsText = threads.toString()
         confirmHigh = false
@@ -162,12 +165,14 @@ private fun BrowserHookDialogContent(req: BrowserBridge.HookRequest) {
 
     /** 校验并同步输入框 → 线程数（非法输入保持当前值，不写回） */
     fun commitThreads(raw: String) {
+        if (cloudPlatform != null) return
         threadsText = raw
         val n = raw.trim().toIntOrNull() ?: return
         threads = n.coerceIn(1, SettingsRepository.MAX_DOWNLOAD_THREADS)
     }
 
     fun setThreads(n: Int) {
+        if (cloudPlatform != null) return
         threads = n.coerceIn(1, SettingsRepository.MAX_DOWNLOAD_THREADS)
         threadsText = threads.toString()
     }
@@ -175,13 +180,14 @@ private fun BrowserHookDialogContent(req: BrowserBridge.HookRequest) {
     val doAccept: () -> Unit = {
         // 记住这次选的目录，下次弹窗沿用
         settings.browserHookLastSaveDir = saveDir
+        val effectiveThreads = if (cloudPlatform != null) 1 else threads
         val handler = BrowserHookController.onAccept
         if (handler != null) {
             // 先把决定回传给扩展：完成长轮询 + 把自己从 pending 摘掉（弹窗随即消失）。
             // 这里走 Accept 而不是 ReturnToBrowser —— 扩展不会写根域名冷却，
             // 之后同一域名的下载照常继续劫持。
-            BrowserBridge.accept(req, saveDir, threads)
-            handler(req, saveDir, threads)
+            BrowserBridge.accept(req, saveDir, effectiveThreads)
+            handler(req, saveDir, effectiveThreads)
         } else {
             BrowserBridge.returnToBrowser(req)
         }
@@ -200,7 +206,11 @@ private fun BrowserHookDialogContent(req: BrowserBridge.HookRequest) {
                         .fillMaxSize()
                         .padding(18.dp)
                 ) {
-                    DialogHeader(onCancel = { BrowserBridge.cancel(req) })
+                    DialogHeader(
+                        onCancel = { BrowserBridge.cancel(req) },
+                        subtitle = if (cloudPlatform != null) "拦截到浏览器下载，网盘资源固定单线程"
+                        else "拦截到浏览器下载，请选择保存位置与线程数"
+                    )
                     Spacer(Modifier.height(14.dp))
 
                     // 文件信息
@@ -266,66 +276,87 @@ private fun BrowserHookDialogContent(req: BrowserBridge.HookRequest) {
 
                     Spacer(Modifier.height(14.dp))
 
-                    // 线程数：数字输入（精确） + 档位（快捷） + 滑块（粗调）
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "线程数",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Spacer(Modifier.weight(1f))
-                        OutlinedTextField(
-                            value = threadsText,
-                            onValueChange = { commitThreads(it.filter { c -> c.isDigit() }.take(3)) },
-                            singleLine = true,
+                    // 线程数：网盘资源固定单线程；其余为数字输入（精确） + 档位（快捷） + 滑块（粗调）
+                    if (cloudPlatform != null) {
+                        Surface(
                             shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.width(86.dp),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "/ ${SettingsRepository.MAX_DOWNLOAD_THREADS}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Spacer(Modifier.height(8.dp))
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        THREAD_PRESETS.forEach { preset ->
-                            ThreadPresetChip(
-                                label = preset.toString(),
-                                selected = threads == preset,
-                                onClick = { setThreads(preset) }
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                                Text(
+                                    text = "下载方式",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "网盘资源固定单线程下载",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "线程数",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Spacer(Modifier.weight(1f))
+                            OutlinedTextField(
+                                value = threadsText,
+                                onValueChange = { commitThreads(it.filter { c -> c.isDigit() }.take(3)) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.width(86.dp),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "/ ${SettingsRepository.MAX_DOWNLOAD_THREADS}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
 
-                    Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(8.dp))
 
-                    ThreadSlider(
-                        value = threads,
-                        max = SettingsRepository.MAX_DOWNLOAD_THREADS,
-                        onValueChange = { setThreads(it) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            THREAD_PRESETS.forEach { preset ->
+                                ThreadPresetChip(
+                                    label = preset.toString(),
+                                    selected = threads == preset,
+                                    onClick = { setThreads(preset) }
+                                )
+                            }
+                        }
 
-                    if (threads > THREAD_CONFIRM_THRESHOLD) {
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = "超过 $THREAD_CONFIRM_THRESHOLD 线程需二次确认",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
+                        Spacer(Modifier.height(6.dp))
+
+                        ThreadSlider(
+                            value = threads,
+                            max = SettingsRepository.MAX_DOWNLOAD_THREADS,
+                            onValueChange = { setThreads(it) },
+                            modifier = Modifier.fillMaxWidth()
                         )
+
+                        if (threads > THREAD_CONFIRM_THRESHOLD) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = "超过 $THREAD_CONFIRM_THRESHOLD 线程需二次确认",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
 
                     Spacer(Modifier.weight(1f))
@@ -365,7 +396,7 @@ private fun BrowserHookDialogContent(req: BrowserBridge.HookRequest) {
 
 /** 头部：下载图标 + 标题 + 关闭 */
 @Composable
-private fun DialogHeader(onCancel: () -> Unit) {
+private fun DialogHeader(onCancel: () -> Unit, subtitle: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
@@ -393,7 +424,7 @@ private fun DialogHeader(onCancel: () -> Unit) {
             )
             Spacer(Modifier.height(1.dp))
             Text(
-                text = "拦截到浏览器下载，请选择保存位置与线程数",
+                text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

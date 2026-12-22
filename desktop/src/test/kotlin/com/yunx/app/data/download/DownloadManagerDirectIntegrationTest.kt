@@ -3,6 +3,7 @@ package com.yunx.app.data.download
 import com.yunx.app.AppContext
 import com.yunx.app.data.db.DownloadTaskDao
 import com.yunx.app.data.db.DownloadTaskEntity
+import com.yunx.app.data.prefs.SettingsRepository
 import com.yunx.app.util.WindowsToastNotifier
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -19,6 +20,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -29,6 +31,8 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -327,17 +331,165 @@ class DownloadManagerDirectIntegrationTest {
         assertNoCacheChunks(id)
     }
 
+    @Test
+    fun cloudPlatformForcesSingleConnectionIgnoringThreadsAltSourcesAndMultiDirect() = runBlocking {
+        val altHits = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.requestUrl?.encodedPath != "/file") {
+                    altHits.incrementAndGet()
+                    return MockResponse().setResponseCode(404)
+                }
+                val range = request.getHeader("Range")
+                    ?: return MockResponse().setResponseCode(200).setBody(Buffer().write(data))
+                val (s, e) = parseRange(range)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .setHeader("Content-Range", "bytes $s-$e/${data.size}")
+                    .setBody(Buffer().write(data, s.toInt(), (e - s + 1).toInt()))
+            }
+        }
+        val dao = MemoryDownloadTaskDao()
+        val manager = newManager(dao, threads = 64, single = false, multi = true, concurrency = 3)
+        val id = manager.enqueue(
+            url = server.url("/file").toString(),
+            fileName = "cloud-single.bin",
+            size = data.size.toLong(),
+            platform = DownloadPlatform.BAIDU,
+            altSources = listOf(DownloadSource(server.url("/alt").toString(), emptyMap())),
+            saveDir = saveDir.absolutePath,
+            threads = 64
+        )
+        awaitCompleted(dao, id)
+
+        assertEquals(DownloadPlatform.BAIDU, dao.get(id)?.platform)
+        assertEquals(0, dao.get(id)?.threads)
+        assertEquals("备选源不应被网盘任务使用", 0, altHits.get())
+        val ranges = mutableListOf<String>()
+        repeat(server.requestCount) { ranges += server.takeRequest().getHeader("Range").orEmpty() }
+        assertEquals(listOf("bytes=0-0", "bytes=0-${data.size - 1}"), ranges)
+        val saved = File(saveDir, "cloud-single.bin")
+        assertEquals(data.size.toLong(), saved.length())
+        assertArrayEquals(data, saved.readBytes())
+        assertNoDirectTempFiles()
+        assertNoCacheChunks(id)
+    }
+
+    @Test
+    fun cloudTaskDropsLegacyChunkedPlan() = runBlocking {
+        val dao = MemoryDownloadTaskDao()
+        val id = dao.insert(
+            DownloadTaskEntity(
+                url = server.url("/file").toString(),
+                fileName = "cloud-legacy-plan.bin",
+                totalSize = data.size.toLong(),
+                status = DownloadTaskEntity.STATUS_PAUSED,
+                platform = DownloadPlatform.BAIDU,
+                saveDir = saveDir.absolutePath
+            )
+        )
+        val chunkDir = File(AppContext.downloadTmpDir, "download_tmp/$id").apply { mkdirs() }
+        File(chunkDir, "plan.txt").writeText("chunks=4 total=${data.size} main=2")
+        val chunkSize = data.size / 4
+        File(chunkDir, "part_0").writeBytes(data.copyOfRange(0, 1024))
+        File(chunkDir, "part_1").writeBytes(data.copyOfRange(chunkSize, chunkSize + 1024))
+
+        val manager = newManager(dao, threads = 64, single = false, multi = false)
+        manager.start(id)
+        awaitCompleted(dao, id)
+
+        val ranges = mutableListOf<String>()
+        repeat(server.requestCount) { ranges += server.takeRequest().getHeader("Range").orEmpty() }
+        assertEquals(listOf("bytes=0-0", "bytes=0-${data.size - 1}"), ranges)
+        val saved = File(saveDir, "cloud-legacy-plan.bin")
+        assertArrayEquals(data, saved.readBytes())
+        assertNoCacheChunks(id)
+    }
+
+    @Test
+    fun cloudTasksAreSerializedEvenWhenTaskConcurrencyAllowsThree() = runBlocking {
+        val active = AtomicInteger(0)
+        val maxActive = AtomicInteger(0)
+        val firstStart = ConcurrentHashMap<String, Long>()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                val now = active.incrementAndGet()
+                maxActive.updateAndGet { maxOf(it, now) }
+                firstStart.putIfAbsent(path, System.nanoTime())
+                try {
+                    val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(200)
+                        .setBody(Buffer().write(data))
+                    val (s, e) = parseRange(range)
+                    // 让窗口足够宽：无串行锁时两个网盘任务的请求必然在这里重叠
+                    Thread.sleep(250)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .setHeader("Content-Range", "bytes $s-$e/${data.size}")
+                        .setBody(Buffer().write(data, s.toInt(), (e - s + 1).toInt()))
+                } finally {
+                    active.decrementAndGet()
+                }
+            }
+        }
+        val dao = MemoryDownloadTaskDao()
+        val manager = newManager(dao, threads = 64, single = false, multi = false, concurrency = 3)
+        val a = manager.enqueue(
+            url = server.url("/a").toString(),
+            fileName = "cloud-a.bin",
+            size = data.size.toLong(),
+            platform = DownloadPlatform.BAIDU,
+            saveDir = saveDir.absolutePath,
+            threads = 64
+        )
+        val b = manager.enqueue(
+            url = server.url("/b").toString(),
+            fileName = "cloud-b.bin",
+            size = data.size.toLong(),
+            platform = DownloadPlatform.QUARK,
+            saveDir = saveDir.absolutePath,
+            threads = 64
+        )
+        awaitCompleted(dao, a)
+        awaitCompleted(dao, b)
+
+        assertEquals("两个网盘任务的请求不应重叠", 1, maxActive.get())
+        val gapMs = kotlin.math.abs(firstStart.getValue("/b") - firstStart.getValue("/a")) / 1_000_000
+        assertTrue("第二个网盘任务应等第一个完成后才开始，实际间隔 ${gapMs}ms", gapMs >= 300)
+        assertArrayEquals(data, File(saveDir, "cloud-a.bin").readBytes())
+        assertArrayEquals(data, File(saveDir, "cloud-b.bin").readBytes())
+    }
+
+    @Test
+    fun cloudThreadSettingsAndUrlDetectionAreHardLocked() {
+        val settings = SettingsRepository()
+        settings.setDownloadThreads(DownloadPlatform.BAIDU, 64)
+        DownloadPlatform.CLOUD_PLATFORMS.forEach {
+            assertEquals("网盘平台线程数必须固定为 1：$it", 1, settings.downloadThreadsFor(it))
+        }
+        assertEquals(
+            DownloadPlatform.BAIDU,
+            DownloadPlatform.cloudPlatformForUrl("https://bjbgp01.baidupcs.com/file/abc")
+        )
+        assertEquals(
+            DownloadPlatform.QUARK,
+            DownloadPlatform.cloudPlatformForUrls("https://cdn.example.com/x", "https://pan.quark.cn/s/abc")
+        )
+        assertNull(DownloadPlatform.cloudPlatformForUrl("https://github.com/foo/bar.zip"))
+    }
+
     private fun newManager(
         dao: DownloadTaskDao,
         threads: Int,
         single: Boolean,
-        multi: Boolean
+        multi: Boolean,
+        concurrency: Int = 1
     ): DownloadManager = DownloadManager(
         dao = dao,
         downloader = ChunkDownloader { OkHttpClient() },
         threadProvider = { threads },
         saveDirProvider = { saveDir.absolutePath },
-        concurrencyProvider = { 1 },
+        concurrencyProvider = { concurrency },
         retryCountProvider = { 0 },
         keepAwakeProvider = { false },
         showSpeedProvider = { false },

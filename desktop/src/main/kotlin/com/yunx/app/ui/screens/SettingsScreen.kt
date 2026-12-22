@@ -109,25 +109,10 @@ private const val MIRROR_MODE_CUSTOM = "custom"
 /** 按平台下载线程数设置项 */
 private data class ThreadPlatform(val platform: String, val label: String)
 
-/** 线程数设置的分组（网盘 / 视频平台 / 其他），分组内按两列或一列排布 */
+/** 线程数设置的分组（视频平台 / 其他）；网盘固定单线程，不提供并发设置 */
 private data class ThreadPlatformSection(val title: String, val items: List<ThreadPlatform>)
 
 private val threadPlatformSections = listOf(
-    ThreadPlatformSection(
-        "网盘",
-        listOf(
-            ThreadPlatform(DownloadPlatform.QUARK, "夸克网盘"),
-            ThreadPlatform(DownloadPlatform.UC, "UC 网盘"),
-            ThreadPlatform(DownloadPlatform.XUNLEI, "迅雷网盘"),
-            ThreadPlatform(DownloadPlatform.BAIDU, "百度网盘"),
-            ThreadPlatform(DownloadPlatform.C139, "139 网盘"),
-            ThreadPlatform(DownloadPlatform.PAN123, "123 云盘"),
-            ThreadPlatform(DownloadPlatform.PAN115, "115 网盘"),
-            ThreadPlatform(DownloadPlatform.GUANGYA, "光鸭云盘"),
-            ThreadPlatform(DownloadPlatform.ILANZOU, "蓝奏云优享版"),
-            ThreadPlatform(DownloadPlatform.LANZOU, "蓝奏云"),
-        )
-    ),
     ThreadPlatformSection(
         "视频平台",
         listOf(
@@ -887,7 +872,7 @@ fun SettingsScreen(
                         .verticalScroll(rememberScrollState())
                 ) {
                     Text(
-                        text = "按平台分别设置分片并发数；线程数不是越多越好，适当调整",
+                        text = "按平台分别设置分片并发数；网盘资源固定单线程下载。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1769,7 +1754,7 @@ private fun ThreadPlatformGrid(
     }
 }
 
-/** 单个平台线程数卡片：平台名 + 当前线程数（迅雷固定 8，不可点） */
+/** 单个平台线程数卡片：平台名 + 当前线程数 */
 @Composable
 private fun ThreadPlatformCell(
     item: ThreadPlatform,
