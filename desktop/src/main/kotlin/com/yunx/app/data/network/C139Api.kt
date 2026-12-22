@@ -36,7 +36,9 @@ import java.util.zip.GZIPInputStream
  * mcloud-sign 按「明文 body」计算（§4），加密只是传输包装；mcloud-skey 可省略。
  */
 class C139Api(
-    private val clientProvider: () -> OkHttpClient = { HttpClients.apiClient() }
+    private val clientProvider: () -> OkHttpClient = { HttpClients.apiClient() },
+    /** 设备信息由运行环境生成（上游 #231）；未初始化/测试路径使用无隐私占位值。 */
+    private val deviceInfoProvider: () -> C139DeviceInfo = { C139DeviceInfo.fromSystem() }
 ) {
     /** 每次请求动态获取全局客户端（忽略 SSL 开关切换即时生效） */
     private val client get() = clientProvider()
@@ -45,6 +47,10 @@ class C139Api(
 
     private val shareAesKey: SecretKeySpec =
         SecretKeySpec(C139Constants.SHARE_AES_KEY.toByteArray(Charsets.UTF_8), "AES")
+
+    /** 口令 XML 接口使用 App release 的 24 字节密钥（AES-192），不能复用上面的 16 字节 key。 */
+    private val shareCodeAesKey: SecretKeySpec =
+        SecretKeySpec(C139Constants.SHARE_CODE_AES_KEY.toByteArray(Charsets.UTF_8), "AES")
 
     // ---------- mcloud-sign 签名（§4） ----------
 
@@ -99,21 +105,21 @@ class C139Api(
     // ---------- §14 分享接口 AES-CBC 加解密（固定密钥 + IV 前置） ----------
 
     /** 明文 JSON → 加密 base64（IV(16B) 前置） */
-    private fun encryptBody(plaintext: String): String {
+    private fun encryptBody(plaintext: String, key: SecretKeySpec = shareAesKey): String {
         val iv = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.ENCRYPT_MODE, shareAesKey, IvParameterSpec(iv))
+        cipher.init(Cipher.ENCRYPT_MODE, key, IvParameterSpec(iv))
         val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
         return Base64.getEncoder().encodeToString(iv + ct)
     }
 
     /** 加密 base64 → 明文 JSON；解密后若为 gzip（首 2 字节 0x1f 0x8b）先解压（alist YunCrypto 同款） */
-    private fun decryptBody(b64: String): String {
+    private fun decryptBody(b64: String, key: SecretKeySpec = shareAesKey): String {
         val raw = Base64.getDecoder().decode(b64)
         val iv = raw.copyOfRange(0, 16)
         val ct = raw.copyOfRange(16, raw.size)
         val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-        cipher.init(Cipher.DECRYPT_MODE, shareAesKey, IvParameterSpec(iv))
+        cipher.init(Cipher.DECRYPT_MODE, key, IvParameterSpec(iv))
         var d = cipher.doFinal(ct)  // PKCS5Padding 自动去填充
         // alist YunCrypto 同款：解密后若为 gzip 则解压（首 2 字节 0x1f 0x8b）
         if (d.size > 2 && d[0] == 0x1f.toByte() && d[1] == 0x8b.toByte()) {
@@ -123,6 +129,91 @@ class C139Api(
     }
 
     // ---------- 分享解析（§15，7.13+ 加密） ----------
+
+    /**
+     * 个人云盘口令 → 真实分享链接（上游 #231）。
+     *
+     * 第一段必须把用户提供的提取码一起发给服务端；缺密码时受保护分享会直接报 9188。
+     * 两段请求都使用 App release 的 AES-192-CBC 加密，并尽量携带已登录 139 账号的
+     * Authorization/account 上下文。拿到服务端回吐的提取码后，再查询官方分享地址。
+     */
+    suspend fun resolveKouling(
+        command: C139Kouling,
+        cookie: String = "",
+        authorization: String? = null
+    ): C139ResolvedKouling = withContext(Dispatchers.IO) {
+        val effectiveAuthorization =
+            authorization?.takeIf { it.isNotBlank() } ?: C139Constants.extractAuthorization(cookie)
+        val account = C139Constants.extractAccountFull(cookie)
+            ?: effectiveAuthorization?.let(::accountFromAuthorization).orEmpty()
+        val infoXml = postShareCodeXml(
+            C139Constants.SHARE_CODE_INFO_URL,
+            buildC139KoulingInfoRequest(command, account, command.password),
+            effectiveAuthorization
+        )
+        val info = parseC139KoulingInfo(infoXml)
+        val password = command.password.ifBlank { info.password }
+        val generalXml = postShareCodeXml(
+            C139Constants.SHARE_CODE_GENERAL_URL,
+            buildC139KoulingGeneralRequest(command, account, password),
+            effectiveAuthorization
+        )
+        val general = parseC139KoulingGeneral(generalXml)
+        general.copy(
+            title = general.title.ifBlank { info.title },
+            password = password
+        )
+    }
+
+    /**
+     * 口令 XML 接口专用 POST：请求和响应均按 AES-192-CBC 处理。
+     *
+     * 为什么不复用 [sharePostAnonymous] / [sharePostEncrypted]：
+     * - 普通分享 JSON 接口使用 16 字节 [C139Constants.SHARE_AES_KEY]；口令 XML 接口必须使用
+     *   App release 的 24 字节 [C139Constants.SHARE_CODE_AES_KEY]，混用会得到 `01000019` 解密错误。
+     * - `hcy-cool-flag: 1` 让网关按密文处理请求，`type-factory: 0` 与 App 渠道头参与选择密钥和路由。
+     * - 请求体是加密后的 XML，不是 JSON；Content-Type 必须保持 `text/xml`。
+     * - 正常情况下响应也是同密钥加密的 Base64；少数网关配置会直接透传明文 XML，因此解密失败后
+     *   仅在响应确实以 `<` 开头时回退明文。
+     */
+    private fun postShareCodeXml(url: String, body: String, authorization: String?): String {
+        val mediaType = "text/xml; charset=UTF-8".toMediaType()
+        val deviceInfo = deviceInfoProvider()
+        val builder = Request.Builder()
+            .url(url)
+            .header("hcy-cool-flag", "1")
+            .header("type-factory", "0")
+            .header("Accept-Charset", "UTF-8")
+            .header("Accept-Language", "zh-CN")
+            .header("x-DeviceInfo", deviceInfo.appDeviceInfo())
+            .header("x-yun-client-info", deviceInfo.appDeviceInfo())
+            .header("x-yun-app-channel", C139Constants.SHARE_CODE_APP_CHANNEL)
+            .header("x-huawei-channelSrc", C139Constants.SHARE_CODE_APP_CHANNEL)
+            .header("x-MM-Source", C139Constants.SHARE_CODE_MM_SOURCE)
+            .header("x-SvcType", "1")
+            .header("x-NetType", "1")
+            .header("x-yun-user-agent", deviceInfo.appUserAgent())
+            .header("User-Agent", C139Constants.SHARE_MOBILE_UA)
+            .header("Origin", "https://yun.139.com")
+            .header("Referer", "https://yun.139.com/")
+        if (!authorization.isNullOrBlank()) builder.header("Authorization", authorization)
+        val request = builder
+            .post(encryptBody(body, shareCodeAesKey).toRequestBody(mediaType))
+            .build()
+        val response = client.newCall(request).execute()
+        val responseText = response.use {
+            it.body?.string() ?: throw IllegalStateException("139 云盘口令解析失败：响应为空")
+        }
+        if (!response.isSuccessful) {
+            throw IllegalStateException("139 云盘口令解析失败（HTTP ${response.code}）")
+        }
+        return runCatching { decryptBody(responseText, shareCodeAesKey) }
+            .getOrElse {
+                // 兼容网关未触发加密而直接透传 XML 的情况。
+                if (responseText.trimStart().startsWith("<")) responseText
+                else throw IllegalStateException("139 云盘口令解析失败：响应解密失败", it)
+            }
+    }
 
     /**
      * 分享标题：getOutLinkGeneral（匿名，§2.3）→ data.getOutLinkGeneralResp.outLinkGeneral[].lkName；

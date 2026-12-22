@@ -124,7 +124,8 @@ class VideoResolveViewModel internal constructor(
             require(modelClass == VideoResolveViewModel::class)
             return VideoResolveViewModel(
                 VideoParseRepository(
-                    VideoAccountRepository(AppDatabase.get().videoAccountDao())
+                    VideoAccountRepository(AppDatabase.get().videoAccountDao()),
+                    settings = com.yunx.app.data.prefs.SettingsRepository()
                 )
             ) as T
         }

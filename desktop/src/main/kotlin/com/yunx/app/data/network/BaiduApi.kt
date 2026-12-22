@@ -50,10 +50,15 @@ class BaiduApi(
 
     // ---------- 账号 ----------
 
-    /** 获取昵称（gettemplatevariable 的 username 字段）；失败返回 null */
+    /**
+     * 获取昵称（gettemplatevariable 的 username 字段）。
+     *
+     * 返回 `null` = 请求失败或登录态无效（errno != 0）；返回空串 = 接口成功但服务端没给昵称。
+     * ★ 两种结果必须区分：调用方用 `null` 判定「登录态无效」，用空串回退默认昵称（上游 #317）。
+     */
     suspend fun fetchNickname(cookie: String): String? = withContext(Dispatchers.IO) {
         val result = templateVariable(cookie, """["username"]""") ?: return@withContext null
-        result.optString("username").takeIf { it.isNotBlank() }
+        result.optString("username").trim().takeUnless { it == "null" }.orEmpty()
     }
 
     /** 获取 bdstoken（gettemplatevariable，带缓存） */
@@ -370,7 +375,12 @@ suspend fun listShare(surl: String, sekey: String, dir: String, cookie: String, 
         dlink
     }
 
-    /** 删除个人网盘文件（转存后清理），按完整路径删除 */
+    /**
+     * 删除个人网盘文件（转存后清理），按完整路径删除。
+     *
+     * ★ 必须带站内 Referer：`/api/filemanager?opera=delete` 在纯 Cookie 会话下缺它时会静默失败
+     *   （与 createDir / deleteFiles 同一口径）；清理转存依赖这个返回值（上游 #315）。
+     */
     suspend fun deleteFile(path: String, cookie: String): Boolean = withContext(Dispatchers.IO) {
         val bdstoken = getBdstoken(cookie) ?: return@withContext false
         val body = "filelist=${URLEncoder.encode("""["$path"]""", "UTF-8")}"
@@ -379,6 +389,7 @@ suspend fun listShare(surl: String, sekey: String, dir: String, cookie: String, 
                 "&bdstoken=$bdstoken&newVerify=1&clienttype=0&app_id=${BaiduConstants.APP_ID}&web=1")
             .header("Cookie", cookie)
             .header("User-Agent", BaiduConstants.UA_WEB)
+            .header("Referer", "https://yun.baidu.com/disk/main")
             .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
             .post(body.toRequestBody(formMediaType))
             .build()

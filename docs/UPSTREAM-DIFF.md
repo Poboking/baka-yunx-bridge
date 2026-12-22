@@ -478,6 +478,52 @@
 | 认证备份的 Android auto-backup 规则（`AuthBackupManager` 里的 XML 片段） | **不适用**：桌面备份走文件导入导出 |
 | 调试页「重连」文案与按钮 | 桌面已有等价入口，仅同步判据与日志文本（「手动抢占」→「手动重连」） |
 
+### 9.17 本次对齐（上游 `4bd22e4..efed58f`，#208 ~ #337，2026-12-22）
+
+本轮覆盖 30 个上游提交，对齐点推进到 **`efed58f`**。校验：`:desktop:jar` 编译通过，`:desktop:testInProcess` 124 项通过。
+
+#### 已移植
+
+| 上游内容（提交） | 桌面实现与取舍 |
+| --- | --- |
+| 蓝奏云 `lanzn.com` 新域名 + 下载文件名归一化（`4bc9260` / #228） | `LanzouConstants.HOST_REGEX` 与 `ShareLinkParser` 加入 `lanzn` 域名族；新增 `util/DownloadFileNames.normalize`（冲突后缀归位、文本类冗余 `.txt` 归并），`DownloadManager.enqueue` 入库前统一归一化 |
+| 蓝奏文件夹分享下载 + 光鸭登录误报/分享翻页（`fbcbd0b` / #229） | `LanzouApi.listShareFolder` / `getShareDownloadLink` 按上游重写（退避重试、`fidToken` 二次落地、ajax 脚本定位、`dataObjects/jsProperties`）；`GuangYaApi.listShareFiles` 三级翻页 + `dataOf` 顶层回退；光鸭账号 `pendingSmsDevice` 复用、`sharePwdCache` 刷新 `stoken`；登录结果按 `fold` 判定成功 |
+| GitHub Token 弹窗直达链接（`8bb8575` / #232） | `MainScreen` Token 弹窗新增「↗ 从 GitHub 获取 Token」，浏览器打不开时复制链接并按 Snackbar 提示 |
+| 139 网盘口令（`de17681` / #231） | 新增 `C139Kouling` 解析器与桌面版 `C139DeviceInfo`；`C139Api.resolveKouling`（口令 AES、ShareCode XML、App 头）；`ResolveViewModel` 优先识别 139 口令，输入页/剪贴板提示支持口令 |
+| 抖音图集图片列表稳定（`5f8f8a4` / #274） | `DouyinParser` 等待唯一作品图数量稳定 1.5s（8s 上限）并记录 `__yunxDomTimeline` 诊断 |
+| 微博图片抓原图 + 并行探测（`654fb63` / #292） | `WeiboParser.resolveBestPic` 并行 HEAD `orj1080/mw2000/large` 按体积取最大，校验 `content-type: image`，失败回退原地址 |
+| 详细文件命名 + 批量下载新建文件夹（`8add4ec` / #293） | 新增 `data/download/MediaNaming`；`VideoParseResult` 增 `authorId`，各解析器补齐作者 ID/发布时间；`SettingsRepository` 增 `mediaNamingDetailed`（默认关）与 `batchDownloadFolderEnabled`（默认开）；`VideoParseRepository` 按开关重命名，`MainScreen.enqueueVideoMedias` 按开关加「作品标题/」文件夹前缀；桌面设置页新增两个开关 |
+| 多文件下载总大小未知（`30a8244` / #291） | `DownloadManager` 流式下载收尾前回写实际字节数为 `totalSize`，`finishDownload` 增 `verifySize`（大小未知跳过合并校验）；下载页文件夹组与任务卡未知总大小时切不确定进度条并显示「状态 · 已下载 [· 速度]」 |
+| 扩展名按文件头纠正 + 列表按时间混排（`0a651c4` / #297） | 新增 `MediaTypeSniffer`（仅图片扩展名按魔数纠正，保存前改名并回写 DB）；`DownloadListLayout.rows` 单文件与文件夹组统一按创建时间倒序（失败项仍置顶） |
+| 百度清理临时转存不再静默失败（`c0683e3` / #315） | `BaiduApi.deleteFile` 补站内 `Referer`；`BaiduResolveRepository.deleteTransferred` 删除失败写 `baidu_temp_cleanup_failed` 诊断日志 |
+| 百度登录校验失败不落库（`723e22c` / #317） | `BaiduApi.fetchNickname` 区分「接口失败/登录态无效（null）」与「无昵称（空串）」；`BaiduConstants.isValidCookie` 要求 `BDUSS + STOKEN`；`saveBaiduAccount` 仅在昵称接口成功（非 null）时落库；登录页必需键与文案同步 |
+| 抖音实况照片资源提取（`f0a48e4` / #313） | `DouyinParser` 动图列表保留空串占位（避免 Live Photo 错配），DOM 兜底按 Swiper slide 取动图视频（`videoSrcOf`/`domMotionUrl`） |
+| 口令服务 5xx 提示（`0ed4357` / #318） | `StarSeaApi.describeFailure` 与 `XunleiApi.parseKouling` 对 5xx 统一提示「口令服务暂时不可用，请稍后重试」 |
+| 暂停不再覆盖完成状态（`a7941ba` / #320） | `DownloadManager.pause` / `pauseEngineTask` 对 `COMPLETED`/`FAILED` 直接返回；`finishDownload` commit 后的记账放进 `NonCancellable`；删除弹窗按 `savePath` 非空判定可删本地文件 |
+| 哔哩哔哩分享链接语言路径（`122edbb` / #335） | `VideoLinkParser` B 站正则支持 `/en/`、`/zh-Hans/` 等语言前缀 |
+| 导出日志 Authorization 打码（`35f6c46` / #331） | `LogRedactor` 脱敏 `Authorization` 时支持 `Bearer/Basic/token` 方案前缀 |
+| 路径校验 trim（`efed58f` / #330） | `DownloadPathPolicy` 对 `.`/`..` 组件先 `trim()` 再判断，堵住带空白的目录穿越 |
+| GitHub 下载镜像前缀（`b8686d9` / #322） | **桌面已有**：GitHub 下载统一经 `GitHubMirror.activePrefix()` 读取设置镜像，默认自动选最快或用户固定 |
+
+#### 跳过 / 桌面差异
+
+| 上游内容（提交） | 处理 |
+| --- | --- |
+| 凭证改明文、下线 Android Keystore（`31eb0ec` / #208） | **不适用**：桌面凭证走本机文件密钥（`CredentialCipher`/`DbKeyStore`），无 Android Keystore 失效链路；迅雷登录页「添加账号闪退」桌面早已用 `loginSucceeded` 计数修复 |
+| 个人盘上传、缩略图、在线预览 + 账号页排序（`648a16d` / #233） | **未移植**：桌面云盘页现为纯列表，无上传/缩略图/云端预览模块；属独立功能工程 |
+| 全应用多语言（`2381a52` / #247） | **不适用**：桌面端单语中文（文案硬编码为中文），未引入 Android `values-*` 资源体系 |
+| 文档/贡献模板（`cc9afe2` / #261） | **跳过**：仅 Android 仓库文档与模板 |
+| 任务列表 CursorWindow 溢出（`65446a5` / #314） | **不适用**：Android Room 查询窗口限制；桌面 JDBC 游标无此问题 |
+| 通知图标 / 通知点击（`b1b5354` #316、`753c74a` #321） | **不适用**：Android `DownloadService` 通知；桌面走 Windows 通知链，无同类资源/Intent 参数 |
+| 百度网盘 P2P 下载（`e54a88a` / #240） | **未移植**：含 P2P 协议栈、加密与批量 locatedownload 重构（约 3k 行），平台独立工程，后续单列；桌面现有百度直链下载不变 |
+| 控制中心快捷磁贴 / 悬浮解析（`ca44fc2` / #265） | **不适用**：Android TileService / Activity，桌面无系统磁贴 |
+| 解析历史记录（`23aadf1` / #337） | **桌面已有等价能力**：`link_history` + `LinkHistoryDialog`（搜索/删除/清空/重新解析，覆盖网盘与 GitHub）；未搬 Android 新表/独立历史页与视频历史 |
+
+#### 建议测试点（待确认）
+
+- `GuangYaResolveRepository` `freshShareToken`：`sharePwdCache` 过期刷新路径目前无单测，若上游接口再变可能回归「分享翻页后下载 403」。
+- `MediaNaming.detailed` 的 `authorId`/发布时间缺失分支与 `DownloadFileNames.normalize` 的极端文件名（多点号、Windows 保留名）暂无覆盖。
+
 
 
 

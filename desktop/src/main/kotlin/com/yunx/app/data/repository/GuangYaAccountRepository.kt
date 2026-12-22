@@ -32,6 +32,13 @@ class GuangYaAccountRepository(
     fun cachedDeviceId(): String? = cachedDeviceId
 
     /**
+     * 短信验证码流程里「发码那台设备」：服务端把 verification 绑在发码时的设备上，
+     * 新用户每次 deviceOf 都会随机生成新设备，验码/登录换设备必报验证码无效（上游 #229）。
+     */
+    @Volatile
+    private var pendingSmsDevice: GuangYaDevice? = null
+
+    /**
      * access token 的本地到期时间（毫秒，0 = 未知）。冷启动为 0，会在首次 ensureAccessToken 时
      * 用 refresh_token 换一次新 token。
      */
@@ -75,6 +82,8 @@ class GuangYaAccountRepository(
     /** 发送短信验证码：手机号规范化为 "+86 xxx" 后请求。 */
     suspend fun sendSms(phoneNumber: String): Result<GuangYaSmsChallenge> = runCatching {
         val device = deviceOf(dao.getAccount())
+        // 记下发码设备：随后 smsLogin 必须用同一台
+        pendingSmsDevice = device
         api.sendSmsCode(api.normalizeAccount(phoneNumber), device)
     }
 
@@ -90,7 +99,8 @@ class GuangYaAccountRepository(
         newAccount: Boolean = false
     ): Result<GuangYaAccountEntity> = runCatching {
         val existing = dao.getAccount()
-        val device = deviceOf(existing)
+        // 优先沿用发码时的设备（见 pendingSmsDevice 注释）；没有发码记录才现生成
+        val device = pendingSmsDevice ?: deviceOf(existing)
         cachedDeviceId = device.deviceId
         val normalized = api.normalizeAccount(phoneNumber)
         val verificationToken = api.verifySmsCode(verificationId, code, device)

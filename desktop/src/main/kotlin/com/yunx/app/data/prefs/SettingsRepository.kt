@@ -156,6 +156,28 @@ class SettingsRepository {
         }
 
     /**
+     * 详细文件命名（下载设置，默认**关**＝沿用「内容标题」命名；上游 #293）。
+     * 开启后解析结果的文件名改为 `平台_作者(@ID)_标题_时间_类型_序号`（见 `MediaNaming`）。
+     * 只影响「视频/图集解析」下载，网盘下载的文件名不受影响。
+     */
+    var mediaNamingDetailed: Boolean
+        get() = prefs.getBoolean("media_naming_detailed", false)
+        set(value) {
+            prefs.putBoolean("media_naming_detailed", value)
+        }
+
+    /**
+     * 批量下载是否新建文件夹（下载设置，**默认 true = 保持原有行为**；上游 #293）。
+     * - true：多文件下载按 `作品标题/`（详细命名开启时用 `平台_作者(@ID)_时间`）建子文件夹；
+     * - false：直接平铺到默认下载目录，不建子目录。
+     */
+    var batchDownloadFolderEnabled: Boolean
+        get() = prefs.getBoolean("batch_download_folder_enabled", true)
+        set(value) {
+            prefs.putBoolean("batch_download_folder_enabled", value)
+        }
+
+    /**
      * 储存目录（设置 → 储存目录）：目录配置本身必须存在 Preferences 里（而不是数据目录里），
      * 否则把数据目录搬走后就再也读不到「该去哪找数据」。**改动需重启生效**（启动时只读一次）。
      */

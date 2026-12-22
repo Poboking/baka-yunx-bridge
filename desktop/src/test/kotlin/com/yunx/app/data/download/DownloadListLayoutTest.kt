@@ -61,21 +61,23 @@ class DownloadListLayoutTest {
     }
 
     @Test
-    fun rootTasksStayFirstAndFailedRowsStayOnTop() {
+    fun folderGroupsMixWithRootTasksByCreateTimeAndFailedRowsStayOnTop() {
         val tasks = listOf(
-            task(id = 1, fileName = "a.bin", status = DownloadTaskEntity.STATUS_COMPLETED),
-            task(id = 2, fileName = "folder/x.bin", status = DownloadTaskEntity.STATUS_DOWNLOADING),
-            task(id = 3, fileName = "b.bin", status = DownloadTaskEntity.STATUS_FAILED),
-            task(id = 4, fileName = "folder/y.bin", status = DownloadTaskEntity.STATUS_FAILED)
+            task(id = 1, fileName = "a.bin", status = DownloadTaskEntity.STATUS_COMPLETED, createTime = 100),
+            task(id = 2, fileName = "folder/x.bin", status = DownloadTaskEntity.STATUS_DOWNLOADING, createTime = 200),
+            task(id = 3, fileName = "b.bin", status = DownloadTaskEntity.STATUS_FAILED, createTime = 150),
+            task(id = 4, fileName = "folder/y.bin", status = DownloadTaskEntity.STATUS_FAILED, createTime = 180)
         )
 
         val rows = DownloadListLayout.rows(tasks, globalRoot(), emptySet())
 
+        // 失败项置顶（folder 组失败、最新 200 > 单个失败任务 150），同级按创建时间倒序（上游 #297）；
+        // 文件夹组不再强制排在所有单文件之后
+        assertTrue(rows.first() is DownloadListRow.FolderHeader)
         val rootIds = rows.filterIsInstance<DownloadListRow.RootTask>().map { it.task.id }
         assertEquals(listOf(3L, 1L), rootIds)
         val children = rows.filterIsInstance<DownloadListRow.FolderChild>().map { it.task.id }
         assertEquals(listOf(4L, 2L), children)
-        assertTrue(rows.first() is DownloadListRow.RootTask)
     }
 
     @Test
@@ -126,13 +128,15 @@ class DownloadListLayoutTest {
         fileName: String,
         status: Int = DownloadTaskEntity.STATUS_DOWNLOADING,
         saveDir: String = "",
-        savePath: String = ""
+        savePath: String = "",
+        createTime: Long = 0L
     ) = DownloadTaskEntity(
         id = id,
         url = "http://example.com/file",
         fileName = fileName,
         saveDir = saveDir,
         savePath = savePath,
-        status = status
+        status = status,
+        createTime = createTime
     )
 }

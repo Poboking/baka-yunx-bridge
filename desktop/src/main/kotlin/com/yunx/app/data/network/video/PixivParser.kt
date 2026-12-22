@@ -132,7 +132,8 @@ object PixivParser : VideoParser {
             "Pixiv 原图列表"
         ).optJSONArray("body")
 
-        val title = body.optString("title")
+        // ★ Pixiv 作品的标题字段是 `illustTitle`；`title` 常常是空的或固定占位（上游 #293）
+        val title = body.optString("illustTitle").ifBlank { body.optString("title") }
         val fileBase = DownloadPathPolicy.sanitizeName(title).take(80).ifBlank { "pixiv_${link.id}" }
 
         val medias = buildList {
@@ -176,6 +177,7 @@ object PixivParser : VideoParser {
             platform = platform,
             title = title,
             author = body.optString("userName"),
+            authorId = body.optString("userId").takeIf { it.isNotBlank() && it != "null" }.orEmpty(),
             cover = medias.first().url,
             text = body.optString("description"),
             timestampSeconds = parseCreateDate(body.optString("createDate")),

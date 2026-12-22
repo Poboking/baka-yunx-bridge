@@ -161,6 +161,8 @@ tasks.register<JavaExec>("testInProcess") {
         "com.yunx.app.data.download.HttpRangePolicyTest",
         "com.yunx.app.data.download.ElasticAllocatorTest",
         "com.yunx.app.data.download.DownloadPathPolicyTest",
+        "com.yunx.app.util.DownloadFileNamesTest",
+        "com.yunx.app.data.download.MediaTypeSnifferTest",
         "com.yunx.app.data.download.DownloadGroupingTest",
         "com.yunx.app.data.download.DownloadListLayoutTest",
         "com.yunx.app.data.download.DirectPartManifestTest",

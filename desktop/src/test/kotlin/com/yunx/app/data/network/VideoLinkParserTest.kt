@@ -52,4 +52,21 @@ class VideoLinkParserTest {
         // 网盘提取码 / 迅雷口令里常有一串数字，不能被当成抖音作品
         assertNull(VideoLinkParser.parse("提取码 7123456789012345678"))
     }
+
+    @Test
+    fun parsesBilibiliVideoWithLocalePath() {
+        // 国际版分享会在 video 前插入 zh-Hant 等语言路径（#288/#335），BV 号必须与普通链接一致
+        for (locale in listOf("zh-Hant", "zh-Hans", "zh-TW", "en")) {
+            val url = "https://www.bilibili.com/$locale/video/BV1BD4h6XEbG?p=1"
+            val parsed = VideoLinkParser.parse("分享视频：$url。")!!
+            assertEquals(url, parsed.url)
+            assertEquals(VideoPlatform.BILIBILI, parsed.platform)
+            assertEquals("video", parsed.kind)
+            assertEquals("BV1BD4h6XEbG", parsed.id)
+        }
+        assertEquals("av170001", VideoLinkParser.parse("https://www.bilibili.com/zh-Hant/video/av170001")?.id)
+        assertNull(VideoLinkParser.parse("https://www.bilibili.com/watchlater/video/BV1BD4h6XEbG"))
+        assertNull(VideoLinkParser.parse("https://www.bilibili.tv/en/video/123456"))
+        assertNull(VideoLinkParser.parse("https://example.com/zh-Hant/video/BV1BD4h6XEbG"))
+    }
 }

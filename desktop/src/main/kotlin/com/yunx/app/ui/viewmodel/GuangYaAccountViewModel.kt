@@ -41,9 +41,16 @@ class GuangYaAccountViewModel(
         if (account.isBlank() || password.isBlank()) {
             false to "请输入光鸭账号和密码"
         } else {
-            val result = repository.login(account, password, newAccount = addNewAccount)
-            if (result.isSuccess) addNewAccount = false
-            true to "登录成功"
+            // 必须按 Result 分流：登录失败时仓库返回 failure 而非抛异常（上游 #229）
+            repository.login(account, password, newAccount = addNewAccount).fold(
+                onSuccess = {
+                    addNewAccount = false
+                    true to "登录成功"
+                },
+                onFailure = { e ->
+                    false to (e.message ?: "光鸭登录失败，请检查账号密码，或切换网页登录")
+                }
+            )
         }
     } catch (e: Exception) {
         false to (e.message ?: "光鸭登录失败，请检查账号密码，或切换网页登录")
@@ -88,8 +95,16 @@ class GuangYaAccountViewModel(
                 isUser,
                 newAccount = addNewAccount
             )
-            if (result.isSuccess) addNewAccount = false
-            true to "登录成功"
+            // 短信登录失败也是 Result.failure，不能无条件回「登录成功」（上游 #229）
+            result.fold(
+                onSuccess = {
+                    addNewAccount = false
+                    true to "登录成功"
+                },
+                onFailure = { e ->
+                    false to (e.message ?: "短信验证码错误或已过期，请重新获取")
+                }
+            )
         }
     } catch (e: Exception) {
         false to (e.message ?: "短信验证码错误或已过期，请重新获取")

@@ -6,6 +6,8 @@ import com.yunx.app.data.network.ShareLinkParser
 import com.yunx.app.data.network.model.DownloadLink
 import com.yunx.app.data.network.model.ShareFile
 import com.yunx.app.data.network.model.ShareSession
+import com.yunx.app.util.DiagnosticLog
+import com.yunx.app.util.LogRedactor
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
@@ -144,9 +146,17 @@ class BaiduResolveRepository(private val api: BaiduApi) : ShareResolveRepository
         onFailure = { Result.failure(it) }
     )
 
-    /** 删除转存文件（失败不阻断）；转存在临时目录时，删完文件后尝试删空目录 */
+    /** 删除转存文件（失败不阻断）；转存在临时目录时，删完文件后尝试删空目录。
+     * 删除失败写一条诊断日志：残留就是这里静默失败、用户只能看到网盘越堆越多（上游 #315）；
+     * 目录非空时删除会失败，因此不会误删其它任务正在用的转存。 */
     private suspend fun deleteTransferred(path: String, cookie: String) {
-        runCatching { api.deleteFile(path, cookie) }
+        val fileDeleted = runCatching { api.deleteFile(path, cookie) }.getOrDefault(false)
+        if (!fileDeleted) {
+            DiagnosticLog.warn(
+                DiagnosticLog.NETWORK, "baidu_temp_cleanup_failed",
+                "删除临时转存失败：${LogRedactor.url(path)}"
+            )
+        }
         val tempDir = "/${BaiduConstants.TEMP_DIR_NAME}"
         if (path.startsWith("$tempDir/")) {
             runCatching { api.deleteFile(tempDir, cookie) }

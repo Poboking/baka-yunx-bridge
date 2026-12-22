@@ -27,7 +27,7 @@ fun BaiduLoginScreen(
         JcefLoginPane(
             loginUrl = BaiduConstants.LOGIN_URL,
             domains = listOf(".baidu.com"),
-            requiredKeys = listOf("BDUSS"),
+            requiredKeys = listOf("BDUSS", "STOKEN"),
             platform = "BAIDU",
             onSave = { cookie -> viewModel.saveBaiduAccount(cookie) },
             onBack = onBack,
@@ -39,7 +39,7 @@ fun BaiduLoginScreen(
             title = "百度网盘登录",
             loginUrl = BaiduConstants.LOGIN_URL,
             platform = "BAIDU",
-            cookieRequirement = "Cookie 需包含 BDUSS=",
+            cookieRequirement = "Cookie 需包含 BDUSS= 与 STOKEN=",
             validityHint = "Cookie 失效后需重新登录",
             onSave = { cookie -> viewModel.saveBaiduAccount(cookie) },
             onBack = onBack,

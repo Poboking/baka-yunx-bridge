@@ -15,6 +15,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -62,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.yunx.app.AppContext
@@ -91,6 +93,8 @@ import com.yunx.app.data.network.XunleiApi
 import com.yunx.app.data.network.video.VideoMedia
 import com.yunx.app.data.network.video.VideoParseResult
 import com.yunx.app.data.network.video.VideoPlatform
+import com.yunx.app.data.download.DownloadPathPolicy
+import com.yunx.app.data.download.MediaNaming
 import com.yunx.app.data.download.VideoDownloads
 import com.yunx.app.data.update.UpdateChecker
 import com.yunx.app.data.db.DownloadTaskEntity
@@ -803,7 +807,11 @@ fun MainScreen(
                     val result = (videoResolveViewModel.uiState as? VideoResolveUiState.Success)?.result
                     if (result != null && medias.isNotEmpty()) {
                         scope.launch {
-                            val queued = enqueueVideoMedias(downloadManager, result, medias, streamMode)
+                            val queued = enqueueVideoMedias(
+                                downloadManager, result, medias, streamMode,
+                                detailedNaming = settings.mediaNamingDetailed,
+                                batchFolderEnabled = settings.batchDownloadFolderEnabled
+                            )
                             SnackbarController.show("已加入下载队列（$queued 项）")
                             currentTab = MainTab.Download
                             videoResolveViewModel.reset()
@@ -1376,7 +1384,9 @@ fun MainScreen(
                             req.qn.takeIf { it > 0 }
                         )
                         val queued = enqueueVideoMedias(
-                            downloadManager, result, result.medias, biliStreamMode(req.mode)
+                            downloadManager, result, result.medias, biliStreamMode(req.mode),
+                            detailedNaming = settings.mediaNamingDetailed,
+                            batchFolderEnabled = settings.batchDownloadFolderEnabled
                         )
                         if (queued > 0) {
                             SnackbarController.show("已加入下载队列（$queued 项）")
@@ -1401,7 +1411,9 @@ fun MainScreen(
                     try {
                         val result = videoResolveViewModel.parseForPluginUrl(req.url)
                         val queued = enqueueVideoMedias(
-                            downloadManager, result, result.medias, VideoStreamMode.MERGE
+                            downloadManager, result, result.medias, VideoStreamMode.MERGE,
+                            detailedNaming = settings.mediaNamingDetailed,
+                            batchFolderEnabled = settings.batchDownloadFolderEnabled
                         )
                         if (queued > 0) {
                             SnackbarController.show("已加入下载队列（$queued 项）")
@@ -1480,6 +1492,26 @@ fun MainScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        // 直达预填好权限的创建页（上游 #232），省去在 GitHub 设置里翻四级菜单
+                        TextButton(
+                            onClick = {
+                                val tokenPage = "https://github.com/settings/tokens/new?scopes=public_repo&description=YunX"
+                                val opened = runCatching {
+                                    java.awt.Desktop.getDesktop().browse(java.net.URI(tokenPage))
+                                }.isSuccess
+                                if (!opened) {
+                                    DesktopActions.copyToClipboard(tokenPage)
+                                    SnackbarController.show("未找到可用浏览器，链接已复制")
+                                }
+                            },
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text(
+                                text = "↗ 从 GitHub 获取 Token",
+                                style = MaterialTheme.typography.bodySmall,
+                                textDecoration = TextDecoration.Underline
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
                         Text(
                             text = "安全提示：仅给最小权限，勿勾选删除/管理类权限；Token 不清空保存即可清除。",
@@ -1696,8 +1728,17 @@ private suspend fun enqueueVideoMedias(
     downloadManager: DownloadManager,
     result: VideoParseResult,
     medias: List<VideoMedia>,
-    streamMode: VideoStreamMode
+    streamMode: VideoStreamMode,
+    detailedNaming: Boolean = false,
+    batchFolderEnabled: Boolean = true
 ): Int {
+    // 「批量下载新建文件夹」默认开（与上游 #293 一致）；关闭后多文件平铺进下载目录。
+    // 多张时文件名带「作品标题/」前缀，下载页把它收纳成可折叠的文件夹组；单张不加前缀。
+    val folder = when {
+        medias.size <= 1 || !batchFolderEnabled -> ""
+        detailedNaming -> MediaNaming.folderName(result)
+        else -> DownloadPathPolicy.sanitizeName(result.title.trim()).take(40)
+    }
     val platform = DownloadPlatform.forVideoPlatform(result.platform)
     var queued = 0
     suspend fun enqueueOne(
@@ -1724,7 +1765,14 @@ private suspend fun enqueueVideoMedias(
         queued++
     }
     medias.forEachIndexed { index, media ->
-        val baseName = VideoDownloads.fileNameFor(result, media, index, medias.size)
+        // 详细命名开启时，解析仓库已把 `media.fileName` 换成 `平台_作者(@ID)_标题_时间_类型_序号`，
+        // 这里直接沿用；未开启仍按原 `标题[_清晰度][_序号]` 规则生成（上游 #293）。
+        val baseName = if (detailedNaming) {
+            media.fileName.ifBlank { VideoDownloads.fileNameFor(result, media, index, medias.size) }
+        } else {
+            VideoDownloads.fileNameFor(result, media, index, medias.size)
+        }
+        val queuedName = if (folder.isBlank()) baseName else "$folder/$baseName"
         val stem = baseName.substringBeforeLast('.', baseName)
         val ext = baseName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
         val dash = media.audioUrl.isNotBlank()
@@ -1732,7 +1780,7 @@ private suspend fun enqueueVideoMedias(
             // 非分轨媒体（或用户选「合并」）：保持原有行为
             !dash || streamMode == VideoStreamMode.MERGE -> enqueueOne(
                 url = media.url,
-                fileName = baseName,
+                fileName = queuedName,
                 headers = media.headers,
                 size = media.size,
                 mergeAudioUrl = media.audioUrl,
@@ -1742,14 +1790,14 @@ private suspend fun enqueueVideoMedias(
             // 仅音频：只下音轨，存 .m4a
             streamMode == VideoStreamMode.AUDIO -> enqueueOne(
                 url = media.audioUrl,
-                fileName = "$stem-audio.m4a",
+                fileName = (if (folder.isBlank()) "" else "$folder/") + "$stem-audio.m4a",
                 headers = media.audioHeaders,
                 size = -1L
             )
             // 仅视频：只下视频轨（无声）
             streamMode == VideoStreamMode.VIDEO -> enqueueOne(
                 url = media.url,
-                fileName = "$stem-video.$ext",
+                fileName = (if (folder.isBlank()) "" else "$folder/") + "$stem-video.$ext",
                 headers = media.headers,
                 size = media.size
             )
@@ -1757,13 +1805,13 @@ private suspend fun enqueueVideoMedias(
             else -> {
                 enqueueOne(
                     url = media.url,
-                    fileName = "$stem-video.$ext",
+                    fileName = (if (folder.isBlank()) "" else "$folder/") + "$stem-video.$ext",
                     headers = media.headers,
                     size = media.size
                 )
                 enqueueOne(
                     url = media.audioUrl,
-                    fileName = "$stem-audio.m4a",
+                    fileName = (if (folder.isBlank()) "" else "$folder/") + "$stem-audio.m4a",
                     headers = media.audioHeaders,
                     size = -1L
                 )

@@ -333,9 +333,9 @@ fun DownloadScreen(
     // 删除全部任务二次确认（可选同时删除本地文件）
     if (showDeleteAllConfirm) {
         var deleteAllLocal by remember { mutableStateOf(false) }
-        val hasCompletedFile = tasks.any {
-            it.status == DownloadTaskEntity.STATUS_COMPLETED && it.savePath.isNotBlank()
-        }
+        // 只要库里记着已保存的文件路径就给「同时删除」选项：历史上「完成瞬间被暂停」
+        // 会把任务写成 PAUSED，此时文件已在下载目录里，旧的 COMPLETED 判断会让它删不掉（上游 #320）
+        val hasCompletedFile = tasks.any { it.savePath.isNotBlank() }
         AlertDialog(
             onDismissRequest = { showDeleteAllConfirm = false },
             title = { Text("删除全部任务") },
@@ -395,9 +395,9 @@ fun DownloadScreen(
     // 删除已完成任务二次确认（可选同时删除本地文件）
     if (showDeleteCompletedConfirm) {
         var deleteCompletedLocal by remember { mutableStateOf(false) }
-        val hasCompletedFile = tasks.any {
-            it.status == DownloadTaskEntity.STATUS_COMPLETED && it.savePath.isNotBlank()
-        }
+        // 只要库里记着已保存的文件路径就给「同时删除」选项：历史上「完成瞬间被暂停」
+        // 会把任务写成 PAUSED，此时文件已在下载目录里，旧的 COMPLETED 判断会让它删不掉（上游 #320）
+        val hasCompletedFile = tasks.any { it.savePath.isNotBlank() }
         AlertDialog(
             onDismissRequest = { showDeleteCompletedConfirm = false },
             title = { Text("删除已完成任务") },
@@ -567,7 +567,8 @@ private fun DeleteConfirmDialog(
     onConfirm: (deleteLocal: Boolean) -> Unit
 ) {
     var deleteLocal by remember { mutableStateOf(false) }
-    val hasLocalFile = task.status == DownloadTaskEntity.STATUS_COMPLETED && task.savePath.isNotBlank()
+    // 同上：PAUSED/FAILED 但库里已有 savePath 的遗留任务也要能连带删掉已保存的文件（上游 #320）
+    val hasLocalFile = task.savePath.isNotBlank()
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -685,14 +686,19 @@ private fun FolderDownloadGroupHeader(
         tasks.count { it.status == DownloadTaskEntity.STATUS_COMPLETED }
     }
     val totalSize = remember(tasks) { tasks.sumOf { it.totalSize } }
-    // 聚合显示钳制：任何单项竞态残留都不会让"已下载 > 总大小"
-    val downloaded = remember(tasks, totalSize) {
-        minOf(tasks.sumOf { it.downloadedSize }, totalSize)
-    }
+    // 聚合显示钳制：任何单项竞态残留都不会让"已下载 > 总大小"；
+    // 但总大小未知（=0）时不能用 0 去钳，否则已下载量会被抹成 0（上游 #291）
+    val rawDownloaded = remember(tasks) { tasks.sumOf { it.downloadedSize } }
+    val downloaded = if (totalSize > 0) minOf(rawDownloaded, totalSize) else rawDownloaded
     val fraction = if (totalSize > 0) {
         (downloaded.toFloat() / totalSize).coerceIn(0f, 1f)
     } else 0f
     val done = completed == tasks.size
+    // 组内任一任务总大小未知（图床不返回 Content-Length）且还在下载时：
+    // 合计分母是 0，进度条/百分比会永远停在 0 —— 切「不确定进度」，只报已下载字节（上游 #291）
+    val unknownTotal = !done && totalSize <= 0L && tasks.any {
+        it.status == DownloadTaskEntity.STATUS_DOWNLOADING || it.status == DownloadTaskEntity.STATUS_PENDING
+    }
     // 展开时去掉底部圆角，与下方子任务拼成同一张卡片
     val expandedShape = RoundedCornerShape(
         topStart = MaterialTheme.shapes.large.topStart,
@@ -743,7 +749,11 @@ private fun FolderDownloadGroupHeader(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "${completed}/${tasks.size} 个文件 · ${formatSize(downloaded)} / ${formatSize(totalSize)}",
+                        text = if (unknownTotal) {
+                            "${completed}/${tasks.size} 个文件 · ${formatSize(downloaded)}"
+                        } else {
+                            "${completed}/${tasks.size} 个文件 · ${formatSize(downloaded)} / ${formatSize(totalSize)}"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -770,6 +780,7 @@ private fun FolderDownloadGroupHeader(
                         text = when {
                             done -> "已完成"
                             merging -> "合并中"
+                            unknownTotal -> "…"
                             else -> "${(fraction * 100).toInt()}%"
                         },
                         style = MaterialTheme.typography.labelMedium,
@@ -792,14 +803,25 @@ private fun FolderDownloadGroupHeader(
 
             // 总体进度条（已完成时隐藏）
             if (expanded && !done) {
-                LinearProgressIndicator(
-                    progress = { fraction },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                )
+                if (unknownTotal) {
+                    // 大小未知：不确定进度条，而不是永远 0% 的死进度条（上游 #291）
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    )
+                }
             }
         }
     }
@@ -883,6 +905,8 @@ private fun DownloadSubTaskRow(
         task.totalSize > 0 -> (task.downloadedSize.toFloat() / task.totalSize).coerceIn(0f, 1f)
         else -> 0f
     }
+    // 总大小未知（图床不给 Content-Length / 不支持 Range）：进度条用不确定态，文字报已下载字节（上游 #291）
+    val unknownTotal = isDownloading && task.totalSize <= 0L && !merging
     // 显示相对路径（去掉顶级目录前缀，如 "A/B/b.mp4" → "B/b.mp4"）
     val displayName = task.fileName.substringAfter('/')
     // 长按任务行弹出操作菜单（复制直链 / 重新下载 / 删除）
@@ -927,6 +951,16 @@ private fun DownloadSubTaskRow(
                         text = when {
                             verifying -> "校验中 · $mergePercent%"
                             merging -> "合并中 · $mergePercent%"
+                            unknownTotal -> buildString {
+                                append(DownloadTaskEntity.statusText(task.status))
+                                append(" · ")
+                                append(formatSize(task.downloadedSize))
+                                val speed = stats?.speed ?: 0L
+                                if (speed > 0) {
+                                    append(" · ")
+                                    append(formatSpeed(speed))
+                                }
+                            }
                             isDownloading && stats != null && stats.speed > 0 -> {
                                 // 有速度时也要带上 P2P 的 peer 概览（BT 任务靠它判断「有没有在连上」）
                                 val peer = p2pPeerText(task, stats)
@@ -1005,18 +1039,28 @@ private fun DownloadSubTaskRow(
                 enter = expandVertically(tween(200)) + fadeIn(tween(200)),
                 exit = shrinkVertically(tween(200)) + fadeOut(tween(150))
             ) {
-                LinearProgressIndicator(
-                    progress = { fraction },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 6.dp),
-                    color = if (task.status == DownloadTaskEntity.STATUS_FAILED) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                )
+                if (unknownTotal) {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp),
+                        color = if (task.status == DownloadTaskEntity.STATUS_FAILED) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                    )
+                }
             }
         }
 
@@ -1057,6 +1101,8 @@ private fun DownloadTaskCard(
         task.totalSize > 0 -> (task.downloadedSize.toFloat() / task.totalSize).coerceIn(0f, 1f)
         else -> 0f
     }
+    // 总大小未知（图床不给 Content-Length / 不支持 Range）：进度条改不确定态，文字报已下载字节（上游 #291）
+    val unknownTotal = isDownloading && task.totalSize <= 0L && !merging
     // 长按任务卡弹出操作菜单（复制直链 / 重新下载 / 删除）
     var showMenu by remember { mutableStateOf(false) }
 
@@ -1169,15 +1215,23 @@ private fun DownloadTaskCard(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                     }
-                    LinearProgressIndicator(
-                        progress = { fraction },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = when (task.status) {
-                            DownloadTaskEntity.STATUS_FAILED -> MaterialTheme.colorScheme.error
-                            else -> MaterialTheme.colorScheme.primary
-                        },
-                        trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                    )
+                    if (unknownTotal) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth(),
+                            color = MaterialTheme.colorScheme.primary,
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = when (task.status) {
+                                DownloadTaskEntity.STATUS_FAILED -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.colorScheme.primary
+                            },
+                            trackColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                        )
+                    }
                     Spacer(modifier = Modifier.height(8.dp))
                 }
             }
@@ -1199,7 +1253,7 @@ private fun DownloadTaskCard(
                         // 合并阶段：底部不要再显示"已下载 100%"，明确告知正在合并
                         "正在合并分片 · $mergePercent% · ${formatSize(task.totalSize)}"
                     } else {
-                        progressText(task)
+                        progressText(task, stats)
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1281,8 +1335,22 @@ private fun p2pPeerText(task: DownloadTaskEntity, stats: DownloadStats?): String
     return parts.joinToString(" · ")
 }
 
-private fun progressText(task: DownloadTaskEntity): String {
-    if (task.totalSize <= 0) return ""
+private fun progressText(task: DownloadTaskEntity, stats: DownloadStats? = null): String {
+    if (task.totalSize <= 0) {
+        // 大小未知：报出「下载中 · 3.2 MB · 1.4 MB/s」，不让这一行成为空白（上游 #291）；
+        // 磁力/种子的「等待元数据」由上方状态行说明，这里不重复。
+        if (P2PLink.matches(task.url)) return ""
+        return buildString {
+            append(DownloadTaskEntity.statusText(task.status))
+            append(" · ")
+            append(formatSize(task.downloadedSize))
+            val speed = stats?.speed ?: 0L
+            if (speed > 0) {
+                append(" · ")
+                append(formatSpeed(speed))
+            }
+        }
+    }
     // 显示值钳制到 total（防恢复竞态残留导致显示超总大小）
     val shown = minOf(task.downloadedSize, task.totalSize)
     val percent = (shown * 100 / task.totalSize).toInt().coerceIn(0, 100)

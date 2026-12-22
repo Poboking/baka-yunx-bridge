@@ -4,6 +4,7 @@ import com.yunx.app.AppContext
 import com.yunx.app.data.gopeed.GopeedEngine
 import com.yunx.app.util.DesktopActions
 import com.yunx.app.util.DiagnosticLog
+import com.yunx.app.util.DownloadFileNames
 import com.yunx.app.util.Log
 import com.yunx.app.util.LogRedactor
 import com.yunx.app.util.WindowsKeepAwake
@@ -20,6 +21,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -796,7 +798,7 @@ class DownloadManager(
         val taskPlatform = if (isP2P) P2PLink.platformFor(url) else platform
         // 文件名兜底：空白时从 URL 推导，避免保存时变成时间戳。
         // P2P 走链接/种子文件自带的显示名（元数据到手后再换成真正的资源名，见 completeEngineTask）
-        val safeName = fileName.ifBlank {
+        val rawName = fileName.ifBlank {
             if (isP2P) {
                 P2PLink.displayName(url).ifBlank { "P2P_${System.currentTimeMillis()}" }
             } else {
@@ -804,6 +806,8 @@ class DownloadManager(
                     .ifBlank { "download_${System.currentTimeMillis()}" }
             }
         }
+        // 全应用唯一的文件名归一化点（上游 #228 / issue #215）：内置下载器与 Gopeed 引擎两条路径一起修。
+        val safeName = DownloadFileNames.normalize(rawName)
         val effectiveShareUrl = shareUrl.ifBlank { currentShareUrl }
         Log.d(TAG, "enqueue: origin=${LogRedactor.url(url)} fileName=$safeName headers=${headers.keys} size=$size shareUrl=$effectiveShareUrl " +
             "dashAudio=${mergeAudioUrl.isNotBlank()} motion=${motionUrl.isNotBlank()}")
@@ -1081,8 +1085,15 @@ class DownloadManager(
                         (it.name.startsWith("seg_") && it.name.endsWith(".part"))
                 }
                 ?.sumOf { it.length() } ?: 0L
-            val t = dao.get(id)
-            if (t != null && real > t.downloadedSize) {
+            val t = dao.get(id) ?: return@launch
+            // ★ 已完成/已失败的任务不能被「暂停」覆盖：点击暂停时任务恰好刚收尾，旧逻辑会把
+            //   COMPLETED 改写成 PAUSED；删除对话框不提供「同时删除本地文件」，重下就会多出一份（上游 #320）。
+            if (t.status == DownloadTaskEntity.STATUS_COMPLETED ||
+                t.status == DownloadTaskEntity.STATUS_FAILED
+            ) {
+                return@launch
+            }
+            if (real > t.downloadedSize) {
                 dao.updateProgress(id, DownloadTaskEntity.STATUS_PAUSED, real, t.totalSize)
             } else {
                 dao.updateStatus(id, DownloadTaskEntity.STATUS_PAUSED)
@@ -1310,6 +1321,13 @@ class DownloadManager(
     /** 转发暂停给引擎 */
     private fun pauseEngineTask(id: Long, engineId: String) {
         scope.launch {
+            // 已完成/已失败的任务不能被「暂停」覆盖（同上，上游 #320）
+            val t = dao.get(id) ?: return@launch
+            if (t.status == DownloadTaskEntity.STATUS_COMPLETED ||
+                t.status == DownloadTaskEntity.STATUS_FAILED
+            ) {
+                return@launch
+            }
             runCatching { withContext(Dispatchers.IO) { GopeedEngine.pauseTask(engineId) } }
                 .onFailure { Log.w(TAG, "引擎暂停失败：${it.message}") }
             dao.updateStatus(id, DownloadTaskEntity.STATUS_PAUSED)
@@ -2602,7 +2620,12 @@ class DownloadManager(
             if (!ok2) throw IllegalStateException("下载失败（Range 与完整下载均失败）")
         }
         if (!isTaskActive()) return
-        finishDownload(id, chunkDir, listOf(partFile), task.fileName, 0, effectiveSaveDir(task))
+        // ★ 总大小未知的流式下载：落盘字节数就是真实大小。回写 totalSize 再收尾，
+        //   否则完成态会显示「0 B」，分组进度也永远没有分母（上游 #291）。
+        val actualSize = partFile.length()
+        dao.updateProgress(id, DownloadTaskEntity.STATUS_DOWNLOADING, actualSize, actualSize)
+        // verifySize=false：这里的 total 是落盘后的实际字节数，不是服务器声明的总大小
+        finishDownload(id, chunkDir, listOf(partFile), task.fileName, actualSize, effectiveSaveDir(task), verifySize = false)
     }
 
     /** HLS（m3u8 转码流，如 UC play）下载：拉取分片合并 → 保存 → 完成回调 */
@@ -3590,7 +3613,9 @@ class DownloadManager(
         fileName: String,
         total: Long,
         /** 本次任务的保存目录（已合并任务级「下载到…」覆盖与全局设置）；null = 系统默认下载目录 */
-        saveDir: String?
+        saveDir: String?,
+        /** 是否用 total 做合并后字节数校验；总大小未知的流式下载传 false（total 是落盘实际大小，见上游 #291） */
+        verifySize: Boolean = true
     ) {
         if (!isTaskActive()) return
         // 分片级校验：下载时记录的分片摘要（合并时逐片重算比对；流式/单流/HLS 路径没有记录，跳过校验）
@@ -3670,77 +3695,92 @@ class DownloadManager(
         // ★ 只在「下载调试」开着时才算：摘要只写进调试日志，调试关着算它没有任何去处（设置页也把该开关藏了）
         val fullShaEnabled = DownloadDebugLog.isEnabled() &&
             runCatching { com.yunx.app.data.prefs.SettingsRepository().fullFileSha256 }.getOrDefault(false)
-        val savedPath = try {
+        try {
             withContext(Dispatchers.IO) {
-            val dest = DownloadSaver.openDestination(fileName, saveDir, total)
-                ?: throw IllegalStateException("无法创建下载目标（下载目录不可用）")
-            try {
-                val out = dest.open() ?: throw IllegalStateException("无法打开下载目标输出流")
-                val fullDigest = if (fullShaEnabled) MessageDigest.getInstance("SHA-256") else null
-                val sink = if (fullDigest != null) DigestOutputStream(out, fullDigest) else out
-                val written = sink.use {
-                    downloader.mergeChunksToStream(chunkFiles, it, ::reportMergeProgress) { part, hex ->
-                        // ★ 分片级校验：重算该片摘要，与下载时记录的对不上 ⇒ 内容级损坏，拒绝保存
-                        val expected = expectedDigests[part.name]
-                        if (expected != null && expected != hex) {
-                            Log.e(TAG, "finishDownload: id=$id 分片校验失败 ${part.name} 期望=$expected 实际=$hex")
-                            DownloadDebugLog.record(
-                                id, "分片校验失败",
-                                "${part.name} 内容与下载时不一致（期望 $expected 实际 $hex）"
-                            )
-                            throw IllegalStateException(
-                                "分片 ${part.name} 校验失败：内容与下载时不一致（已拒绝保存损坏文件）"
-                            )
+                // ★ 扩展名以真实文件头为准：平台格式参数常与真实字节不符（.jpg 实际是 PNG/WebP），
+                //   保存前按魔数纠正，并把纠正后的名字回写数据库，界面上看到的才是能打开的文件名（上游 #297）。
+                val finalName = MediaTypeSniffer.correctImageName(chunkFiles.firstOrNull(), fileName)
+                if (finalName != fileName) {
+                    runCatching { dao.updateFileName(id, finalName) }
+                    DownloadDebugLog.record(id, "扩展名纠正", "原名=$fileName → $finalName（按文件头）")
+                }
+                val dest = DownloadSaver.openDestination(finalName, saveDir, total)
+                    ?: throw IllegalStateException("无法创建下载目标（下载目录不可用）")
+                var committed = false
+                try {
+                    val out = dest.open() ?: throw IllegalStateException("无法打开下载目标输出流")
+                    val fullDigest = if (fullShaEnabled) MessageDigest.getInstance("SHA-256") else null
+                    val sink = if (fullDigest != null) DigestOutputStream(out, fullDigest) else out
+                    val written = sink.use {
+                        downloader.mergeChunksToStream(chunkFiles, it, ::reportMergeProgress) { part, hex ->
+                            // ★ 分片级校验：重算该片摘要，与下载时记录的对不上 ⇒ 内容级损坏，拒绝保存
+                            val expected = expectedDigests[part.name]
+                            if (expected != null && expected != hex) {
+                                Log.e(TAG, "finishDownload: id=$id 分片校验失败 ${part.name} 期望=$expected 实际=$hex")
+                                DownloadDebugLog.record(
+                                    id, "分片校验失败",
+                                    "${part.name} 内容与下载时不一致（期望 $expected 实际 $hex）"
+                                )
+                                throw IllegalStateException(
+                                    "分片 ${part.name} 校验失败：内容与下载时不一致（已拒绝保存损坏文件）"
+                                )
+                            }
                         }
                     }
+                    if (fullDigest != null) {
+                        DownloadDebugLog.record(
+                            id, "全量校验",
+                            "SHA-256=${fullDigest.digest().toHexDigest()} 共 $written 字节"
+                        )
+                    }
+                    if (verifySize && total > 0 && written != total) {
+                        DownloadDebugLog.record(
+                            id, "校验失败",
+                            "期望 $total 字节，实际 $written 字节（拒绝保存损坏文件）"
+                        )
+                        throw IllegalStateException("文件大小校验失败：期望 $total 字节，实际 $written 字节（已拒绝保存损坏文件）")
+                    }
+                    dest.commit()
+                    committed = true
+                    // ★ 文件已 commit 落盘，后续记账必须不可取消：若此时点「暂停」，协程取消会让
+                    //   completeWithAvg 来不及写 savePath，任务停在 PAUSED 且库里没有本地文件路径（上游 #320）。
+                    withContext(NonCancellable) {
+                        completeWithAvg(id, dest.path, total)
+                        DiagnosticLog.log(
+                            DiagnosticLog.DOWNLOAD, "task_complete", taskId = id, status = "completed", size = total,
+                            summary = "合并完成 path=${dest.path} 分片数=${chunkFiles.size}"
+                        )
+                        Log.d(TAG, "finishDownload: id=$id 下载完成 savedPath=${dest.path} size=$total")
+                        taskCallbacks.remove(id)?.let { cb ->
+                            runCatching { cb() }
+                        }
+                        _stats.update { it - id }
+                        chunkDir.deleteRecursively()
+                        DownloadDebugLog.record(
+                            id, "清理临时文件",
+                            "删除分片目录 ${chunkDir.name}（${chunkFiles.size} 片）"
+                        )
+                    }
+                } catch (e: Exception) {
+                    // ★ 已 commit 的文件是完整的，绝不能 abort（后续记账出错时也不该删用户文件）。
+                    if (!committed) {
+                        // 失败/取消：删掉半成品目标文件；★ 分片一律保留（mergeChunksToStream 不再边写边删），
+                        // 于是重试只需重新合并一遍，绝不会退化成「从头重下整个文件」
+                        dest.abort()
+                        DownloadDebugLog.record(
+                            id, "合并失败",
+                            "${e.message ?: e.javaClass.simpleName}（已删除半成品，分片保留可重试）"
+                        )
+                        // ★ 清掉内存里的「合并中」进度：否则任务失败后卡片会一直停在「合并中 100%」，看着像卡死
+                        _stats.update { it + (id to DownloadStats()) }
+                    }
+                    throw e
                 }
-                if (fullDigest != null) {
-                    DownloadDebugLog.record(
-                        id, "全量校验",
-                        "SHA-256=${fullDigest.digest().toHexDigest()} 共 $written 字节"
-                    )
-                }
-                if (total > 0 && written != total) {
-                    DownloadDebugLog.record(
-                        id, "校验失败",
-                        "期望 $total 字节，实际 $written 字节（拒绝保存损坏文件）"
-                    )
-                    throw IllegalStateException("文件大小校验失败：期望 $total 字节，实际 $written 字节（已拒绝保存损坏文件）")
-                }
-                dest.commit()
-                dest.path
-            } catch (e: Exception) {
-                // 失败/取消：删掉半成品目标文件；★ 分片一律保留（mergeChunksToStream 不再边写边删），
-                // 于是重试只需重新合并一遍，绝不会退化成「从头重下整个文件」
-                dest.abort()
-                DownloadDebugLog.record(
-                    id, "合并失败",
-                    "${e.message ?: e.javaClass.simpleName}（已删除半成品，分片保留可重试）"
-                )
-                // ★ 清掉内存里的「合并中」进度：否则任务失败后卡片会一直停在「合并中 100%」，看着像卡死
-                _stats.update { it + (id to DownloadStats()) }
-                throw e
-            }
             }
         } finally {
             // 合并写入结束（成功或失败）：释放目标盘的预留名额
             synchronized(spaceGuardLock) { mergingDestBytes.remove(id) }
         }
-        completeWithAvg(id, savedPath, total)
-        DiagnosticLog.log(
-            DiagnosticLog.DOWNLOAD, "task_complete", taskId = id, status = "completed", size = total,
-            summary = "合并完成 path=$savedPath 分片数=${chunkFiles.size}"
-        )
-        Log.d(TAG, "finishDownload: id=$id 下载完成 savedPath=$savedPath size=$total")
-        taskCallbacks.remove(id)?.let { cb ->
-            runCatching { cb() }
-        }
-        _stats.update { it - id }
-        chunkDir.deleteRecursively()
-        DownloadDebugLog.record(
-            id, "清理临时文件",
-            "删除分片目录 ${chunkDir.name}（${chunkFiles.size} 片）"
-        )
     }
 
     /**

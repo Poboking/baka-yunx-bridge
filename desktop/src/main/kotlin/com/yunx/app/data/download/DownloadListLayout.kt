@@ -53,26 +53,38 @@ internal object DownloadListLayout {
         globalSaveRoot: String?,
         collapsedGroupIds: Set<String>
     ): List<DownloadListRow> {
-        val rows = ArrayList<DownloadListRow>(tasks.size + 8)
+        // 单文件与文件夹组混排，统一按创建时间倒序（上游 #297）：
+        // 以前组永远排在所有单文件之后，批量下载刚建完就沉到底部，像没加进来。
+        // 失败项置顶是桌面既有行为，作为第一排序键保留。
+        data class Entry(
+            val failedRank: Int,
+            val sortTime: Long,
+            val key: String,
+            val rows: List<DownloadListRow>
+        )
 
-        // 根目录任务（无相对路径）单独显示；下载失败的排到最上方（其余保持原有顺序）
+        val entries = ArrayList<Entry>()
+
+        // 根目录任务（无相对路径）
         tasks.filter { !it.fileName.contains('/') }
-            .sortedBy { if (it.status == DownloadTaskEntity.STATUS_FAILED) 0 else 1 }
-            .forEach { rows += DownloadListRow.RootTask(it) }
+            .forEach { task ->
+                entries += Entry(
+                    failedRank = if (task.status == DownloadTaskEntity.STATUS_FAILED) 0 else 1,
+                    sortTime = task.createTime,
+                    key = "root_${task.id}",
+                    rows = listOf(DownloadListRow.RootTask(task))
+                )
+            }
 
-        // 文件夹下载任务：按「保存根目录 + 顶级目录」分组，含失败子任务的组整体置顶
+        // 文件夹下载任务：按「保存根目录 + 顶级目录」分组
         tasks.filter { it.fileName.contains('/') }
             .groupBy { DownloadGrouping.groupKey(it, globalSaveRoot) }
-            .entries
-            .sortedBy { entry ->
-                if (entry.value.any { it.status == DownloadTaskEntity.STATUS_FAILED }) 0 else 1
-            }
-            .forEach { entry ->
-                val (root, folder) = entry.key
+            .forEach { (groupKey, groupTasks) ->
+                val (root, folder) = groupKey
                 val gid = groupId(root, folder)
-                val groupTasks = entry.value
                 val expanded = gid !in collapsedGroupIds
-                rows += DownloadListRow.FolderHeader(
+                val groupRows = ArrayList<DownloadListRow>(1 + if (expanded) groupTasks.size else 0)
+                groupRows += DownloadListRow.FolderHeader(
                     groupId = gid,
                     folder = folder,
                     saveRoot = DownloadGrouping.folderSaveRoot(groupTasks.first(), globalSaveRoot),
@@ -85,7 +97,7 @@ internal object DownloadListLayout {
                         if (it.status == DownloadTaskEntity.STATUS_FAILED) 0 else 1
                     }
                     ordered.forEachIndexed { index, task ->
-                        rows += DownloadListRow.FolderChild(
+                        groupRows += DownloadListRow.FolderChild(
                             groupId = gid,
                             task = task,
                             first = index == 0,
@@ -93,7 +105,20 @@ internal object DownloadListLayout {
                         )
                     }
                 }
+                entries += Entry(
+                    failedRank = if (groupTasks.any { it.status == DownloadTaskEntity.STATUS_FAILED }) 0 else 1,
+                    sortTime = groupTasks.maxOf { it.createTime },
+                    key = "folder_$gid",
+                    rows = groupRows
+                )
             }
-        return rows
+
+        return entries
+            .sortedWith(
+                compareBy<Entry> { it.failedRank }
+                    .thenByDescending { it.sortTime }
+                    .thenBy { it.key }
+            )
+            .flatMap { it.rows }
     }
 }

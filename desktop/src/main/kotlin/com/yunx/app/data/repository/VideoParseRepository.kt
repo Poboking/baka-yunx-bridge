@@ -1,5 +1,6 @@
 package com.yunx.app.data.repository
 
+import com.yunx.app.data.download.MediaNaming
 import com.yunx.app.data.network.HttpClients
 import com.yunx.app.data.network.video.DetectedVideoLink
 import com.yunx.app.data.network.video.VideoHttp
@@ -10,6 +11,7 @@ import com.yunx.app.data.network.video.VideoParseResult
 import com.yunx.app.data.network.video.VideoParsers
 import com.yunx.app.data.network.video.VideoPlatform
 import com.yunx.app.data.network.video.QualitySelectableParser
+import com.yunx.app.data.prefs.SettingsRepository
 import okhttp3.OkHttpClient
 
 /**
@@ -23,7 +25,8 @@ import okhttp3.OkHttpClient
  */
 class VideoParseRepository internal constructor(
     private val accounts: VideoAccountRepository,
-    private val clientProvider: () -> OkHttpClient = { HttpClients.apiClient() }
+    private val clientProvider: () -> OkHttpClient = { HttpClients.apiClient() },
+    private val settings: SettingsRepository = SettingsRepository()
 ) {
 
     /** 从任意文本里识别并解析视频；识别不到视频链接返回 null（调用方据此回退到网盘解析） */
@@ -52,7 +55,10 @@ class VideoParseRepository internal constructor(
         } else {
             parser.parse(resolved, cookie)
         }
-        return result.withSecureMediaUrls()
+        // 只改文件名：详细命名开启且结果带媒体时，按 `平台_作者(@ID)_标题_时间_类型_序号` 重命名（上游 #293）
+        return result.withSecureMediaUrls().let { normalized ->
+            if (settings.mediaNamingDetailed) MediaNaming.detailed(normalized) else normalized
+        }
     }
 
     /**

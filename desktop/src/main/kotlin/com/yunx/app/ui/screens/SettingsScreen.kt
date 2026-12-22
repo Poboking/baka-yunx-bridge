@@ -24,6 +24,8 @@ import androidx.compose.material.icons.outlined.Bolt
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.ContentPaste
+import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Layers
@@ -201,6 +203,8 @@ fun SettingsScreen(
     var maxConcurrent by remember { mutableStateOf(settingsRepo.maxConcurrentDownloads) }
     var speedLimitBps by remember { mutableStateOf(settingsRepo.downloadSpeedLimit) }
     var retryCount by remember { mutableStateOf(settingsRepo.downloadRetryCount) }
+    var mediaNamingDetailed by remember { mutableStateOf(settingsRepo.mediaNamingDetailed) }
+    var batchDownloadFolderEnabled by remember { mutableStateOf(settingsRepo.batchDownloadFolderEnabled) }
     // 夸克取链方式：免转存（默认，不写入网盘）↔ 转存（先存临时目录再取链）
     var quarkNoSave by remember { mutableStateOf(settingsRepo.quarkNoSaveDownload) }
     var showConcurrencyDialog by remember { mutableStateOf(false) }
@@ -280,6 +284,42 @@ fun SettingsScreen(
             title = "失败自动重试",
             description = if (retryCount == 0) "失败后不自动重试" else "失败后自动重试 $retryCount 次（断点续传）",
             onClick = { showRetryDialog = true }
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // 视频/图集下载文件命名：默认沿用作品标题；开启后按 平台_作者(@ID)_标题_时间_类型_序号 命名
+        SettingsItem(
+            icon = Icons.Outlined.Description,
+            title = "详细文件命名",
+            description = if (mediaNamingDetailed) {
+                "平台_作者(@作者ID)_标题_时间_类型_序号"
+            } else {
+                "用内容标题作文件名（默认）"
+            },
+            onClick = {
+                mediaNamingDetailed = !mediaNamingDetailed
+                settingsRepo.mediaNamingDetailed = mediaNamingDetailed
+            },
+            trailing = { Switch(checked = mediaNamingDetailed, onCheckedChange = null) }
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // 批量下载：多文件按作品标题建文件夹（下载页归为一个文件夹组）；关闭后直接平铺到下载目录
+        SettingsItem(
+            icon = Icons.Outlined.CreateNewFolder,
+            title = "批量下载新建文件夹",
+            description = if (batchDownloadFolderEnabled) {
+                "多文件按作品标题新建文件夹，下载页归为一个文件夹组"
+            } else {
+                "多文件直接保存到默认下载目录，不新建文件夹"
+            },
+            onClick = {
+                batchDownloadFolderEnabled = !batchDownloadFolderEnabled
+                settingsRepo.batchDownloadFolderEnabled = batchDownloadFolderEnabled
+            },
+            trailing = { Switch(checked = batchDownloadFolderEnabled, onCheckedChange = null) }
         )
 
         Spacer(modifier = Modifier.height(8.dp))
