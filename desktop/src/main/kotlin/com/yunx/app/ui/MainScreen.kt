@@ -129,6 +129,7 @@ import com.yunx.app.data.repository.XunleiResolveRepository
 import com.yunx.app.ui.clipboard.ClipboardLinkController
 import com.yunx.app.ui.clipboard.ClipboardLinkDetector
 import com.yunx.app.ui.clipboard.ClipboardLinkPopup
+import com.yunx.app.ui.components.BaiduRiskNoticeDialog
 import com.yunx.app.ui.components.BrowserHookController
 import com.yunx.app.ui.components.CloudFailureAlertsDialog
 import com.yunx.app.ui.components.FadeAlertDialog
@@ -1474,6 +1475,9 @@ fun MainScreen(
 
         // 网盘下载失败（直链失效/资源被删/登录过期/限流等）：全局弹窗，不依赖当前所在页面
         CloudFailureAlertsDialog(downloadViewModel)
+
+        // 首次下载百度网盘资源时的风控提示（仅一次）
+        BaiduRiskNoticeDialog(downloadViewModel)
 
         // GitHub Token 配置弹窗（网盘页入口）：AES-GCM 加密存储，输入用密码可见性切换
         if (showGitHubTokenDialog) {

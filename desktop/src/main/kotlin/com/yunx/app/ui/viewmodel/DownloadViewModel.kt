@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import kotlin.reflect.KClass
+import com.yunx.app.AppContext
 import com.yunx.app.data.db.DownloadTaskEntity
 import com.yunx.app.data.download.CloudDownloadAlert
 import com.yunx.app.data.download.CloudIssue
@@ -29,6 +30,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+private const val KEY_BAIDU_RISK_NOTICE_SHOWN = "baidu_risk_notice_shown"
+
 /**
  * 下载页 ViewModel：任务列表（Room Flow → StateFlow）+ 实时统计 + 操作转发。
  */
@@ -47,6 +50,17 @@ class DownloadViewModel(private val manager: DownloadManager) : ViewModel() {
 
     /** 实时下载统计：任务 id → 速度/剩余时间/线程数 */
     val stats: StateFlow<Map<Long, DownloadStats>> = manager.stats
+
+    /** 首次下载百度网盘资源时的一次性风控提示 */
+    private val _baiduRiskNoticeVisible = MutableStateFlow(false)
+    val baiduRiskNoticeVisible: StateFlow<Boolean> = _baiduRiskNoticeVisible.asStateFlow()
+    private var baiduRiskNoticeShown = AppContext.miscPrefs.getBoolean(KEY_BAIDU_RISK_NOTICE_SHOWN, false)
+    private val seenBaiduTaskIds = mutableSetOf<Long>()
+    private var baiduTaskBaselineSeeded = false
+
+    fun dismissBaiduRiskNotice() {
+        _baiduRiskNoticeVisible.value = false
+    }
 
     // ---------- 网盘失败弹窗 ----------
     private val _cloudFailureAlerts = MutableStateFlow<List<CloudDownloadAlert>>(emptyList())
@@ -176,6 +190,20 @@ class DownloadViewModel(private val manager: DownloadManager) : ViewModel() {
         // 新失败（非启动时已存在的旧失败）的网盘任务 → 弹窗；从失败态恢复后再次失败会重新弹。
         viewModelScope.launch {
             manager.tasks.collect { list ->
+                // 首次出现新的百度网盘任务时弹一次风控提示（持久化，只弹一次）
+                val baiduIds = list.filter { it.platform == DownloadPlatform.BAIDU }.map { it.id }
+                if (!baiduTaskBaselineSeeded) {
+                    seenBaiduTaskIds.addAll(baiduIds)
+                    baiduTaskBaselineSeeded = true
+                } else if (!baiduRiskNoticeShown) {
+                    val newBaiduTask = baiduIds.firstOrNull { seenBaiduTaskIds.add(it) }
+                    if (newBaiduTask != null) {
+                        baiduRiskNoticeShown = true
+                        AppContext.miscPrefs.putBoolean(KEY_BAIDU_RISK_NOTICE_SHOWN, true)
+                        _baiduRiskNoticeVisible.value = true
+                    }
+                }
+
                 val failedCloud = list.filter {
                     it.status == DownloadTaskEntity.STATUS_FAILED &&
                         DownloadPlatform.isCloud(it.platform) &&
