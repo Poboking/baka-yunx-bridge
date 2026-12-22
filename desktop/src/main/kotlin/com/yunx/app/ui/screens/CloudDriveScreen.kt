@@ -1,6 +1,6 @@
 package com.yunx.app.ui.screens
 
-import com.yunx.app.ui.SnackbarController
+import com.yunx.app.ui.components.CloudMessageHandler
 import com.yunx.app.ui.BackHandler
 import com.yunx.app.ui.theme.Motion
 import com.yunx.app.ui.theme.animateItemIfAllowed
@@ -101,12 +101,7 @@ fun CloudDriveScreen(
     var showCreateFolder by remember { mutableStateOf(false) }
 
     // 操作结果提示（放在本层：弹窗关闭后仍能正常弹出）
-    LaunchedEffect(viewModel.cloudMessage) {
-        viewModel.cloudMessage?.let {
-            SnackbarController.show(it)
-            viewModel.consumeMessage()
-        }
-    }
+    CloudMessageHandler(viewModel.cloudMessage, viewModel::consumeMessage)
 
     // 下载入队后通知上层切换到「下载」Tab（消费事件，避免再次进入本页重复触发）
     LaunchedEffect(viewModel.downloadTriggered) {

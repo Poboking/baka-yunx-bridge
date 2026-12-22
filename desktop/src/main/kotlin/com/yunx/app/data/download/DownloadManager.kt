@@ -931,22 +931,33 @@ class DownloadManager(
 
     /**
      * 重新下载：用原直链新建任务（任务卡右键菜单「重新下载」）。
-     * 先做 Range 探测校验直链有效性：403/404/网络错误视为直链已过期，返回 false 由 UI 提示。
+     * 先做 Range 探测校验直链有效性；失效时返回具体分类（网盘任务用于弹窗），成功重新入队后返回 null。
      * P2P 资源（磁力 / ed2k / 本地种子文件）跳过探测——getTotalSize 是 HTTP Range 探测，喂它
      * magnet:/ed2k: 必然失败，会让「重新下载」永远提示直链失效；直接重新入队，引擎不可用时由
      * enqueue 的拦截说明原因。
+     * @return null = 已重新加入下载；非 null = 失败原因
      */
-    suspend fun redownload(id: Long): Boolean {
-        val task = dao.get(id) ?: return false
+    suspend fun redownload(id: Long): CloudIssue? {
+        val task = dao.get(id) ?: return CloudIssueClassifier.classify("任务不存在")
         val headers = loadPersistedHeaders(id)
         if (!P2PLink.matches(task.url)) {
             val isCloud = DownloadPlatform.isCloud(task.platform)
             // 网盘直链探测也要排队，避免与正在运行的网盘下载并发请求
-            val check = suspend {
-                runCatching { downloader.getTotalSize(task.url, headers) != null }.getOrDefault(false)
+            val check: suspend () -> CloudIssue? = {
+                try {
+                    if (downloader.getTotalSize(task.url, headers, cloud = isCloud) != null) {
+                        null
+                    } else {
+                        CloudIssueClassifier.classify("直链已过期，请重新获取下载链接", task.platform)
+                    }
+                } catch (e: CloudAccessException) {
+                    e.issue
+                } catch (e: Exception) {
+                    CloudIssueClassifier.classify(e.message ?: "网络异常", task.platform)
+                }
             }
-            val valid = if (isCloud) cloudDownloadMutex.withLock { check() } else check()
-            if (!valid) return false
+            val issue = if (isCloud) cloudDownloadMutex.withLock { check() } else check()
+            if (issue != null) return issue
         }
         // 「重新下载」语义是重头下：旧任务的分片不会再被新任务复用，留着只会继续占缓存
         val freed = DownloadCacheMaintenance.deleteChunkDir(id)
@@ -958,13 +969,14 @@ class DownloadManager(
         if (task.directPart.isNotBlank()) dao.updateDirect(id, "", 0)
         enqueue(
             task.url, task.fileName, headers, task.totalSize, task.platform,
+            shareUrl = task.shareUrl,
             saveDir = task.saveDir,
             // DASH 合轨 / 动态照片任务的「重新下载」也必须带上另外几路资源，否则只会下到半截内容
             mergeAudioUrl = task.mergeAudioUrl,
             mergeAudioHeaders = loadPersistedMergeAudioHeaders(task.mergeAudioHeadersJson),
             motionUrl = task.motionUrl
         )
-        return true
+        return null
     }
 
     /** 开始/恢复下载（断点续传） */
@@ -1970,6 +1982,9 @@ class DownloadManager(
                     // 不计入失败重试次数，避免把任务的 retryCount 消耗掉。
                     Log.w(TAG, "runTaskWithRetry: id=$id 直写回退缓存模式：${e.message}")
                     continue
+                } catch (e: CloudAccessException) {
+                    // 直链已确定失效/登录过期/被限流：重试不会改变结果，直接交给 UI 弹窗
+                    throw e
                 } catch (e: Exception) {
                     // 磁盘空间不足是确定性错误：重试只会继续写盘/继续失败，直接交给 UI 展示原因
                     if (e is DownloadCacheMaintenance.LowDiskSpaceException) throw e
@@ -2045,11 +2060,11 @@ class DownloadManager(
         // 避免各平台传入的 size 与实际不符导致分片区间错误 → 文件截断/膨胀损坏
         // 镜像主 URL 探测失败且带回退直连时（GitHub 下载），整任务切到原始直连重下，避免镜像挂掉整任务失败
         val fallbackUrl = taskFallbackUrls[id]
-        var probedSize = downloader.getTotalSize(task.url, headers)
+        var probedSize = downloader.getTotalSize(task.url, headers, cloud = isCloudTask)
         if (probedSize == null && !fallbackUrl.isNullOrBlank()) {
             Log.w(TAG, "runTask: id=$id 镜像主 URL 不可达，回退原始直连下载")
             task = task.copy(url = fallbackUrl)
-            probedSize = downloader.getTotalSize(task.url, headers)
+            probedSize = downloader.getTotalSize(task.url, headers, cloud = isCloudTask)
         }
         val total = probedSize
             ?: taskSizes[id]?.takeIf { it > 0 }
@@ -2383,7 +2398,8 @@ class DownloadManager(
                                     // ★ chunkKey = 该片的起点：让「重连」/抢占能据此主动掐断这条连接
                                     chunkKey = diag.start.toString(),
                                     preempt = diag.preempt,
-                                    contentDigest = partDigest
+                                    contentDigest = partDigest,
+                                    cloud = isCloudTask
                                 ) { bytes ->
                                     speedLimiter.awaitAllow(bytes)
                                     diag.bytes.addAndGet(bytes)   // 采样：供看门狗算瞬时速度
@@ -2400,6 +2416,8 @@ class DownloadManager(
                                     persistProgressIfDue(id, new, total, force = false, lastAt = lastPersistAt)
                                 }
                             } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: CloudAccessException) {
                                 throw e
                             } catch (e: Exception) {
                                 failReason.compareAndSet(null, "分片 ${i + 1}/$mainPoolCount：${e.message ?: e.javaClass.simpleName}")
@@ -2457,7 +2475,8 @@ class DownloadManager(
                                     partFile = segFile, headers = src.headers,
                                     chunkKey = diag.start.toString(),
                                     preempt = diag.preempt,
-                                    contentDigest = segDigest
+                                    contentDigest = segDigest,
+                                    cloud = isCloudTask
                                 ) { bytes ->
                                     speedLimiter.awaitAllow(bytes)
                                     diag.bytes.addAndGet(bytes)   // 采样：供看门狗算瞬时速度
@@ -2475,6 +2494,8 @@ class DownloadManager(
                                 }
                             }
                         } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: CloudAccessException) {
                             throw e
                         } catch (e: Exception) {
                             ChunkResult.FAILED
@@ -2598,7 +2619,8 @@ class DownloadManager(
                                         partFile = m.file, headers = src.headers,
                                         chunkKey = diag.start.toString(),
                                         preempt = diag.preempt,
-                                        contentDigest = retryDigest
+                                        contentDigest = retryDigest,
+                                        cloud = isCloudTask
                                     ) { bytes ->
                                         speedLimiter.awaitAllow(bytes)
                                         diag.bytes.addAndGet(bytes)   // 采样：供看门狗算瞬时速度
@@ -2610,6 +2632,8 @@ class DownloadManager(
                                     }
                                 }
                             } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: CloudAccessException) {
                                 throw e
                             } catch (e: Exception) {
                                 ChunkResult.FAILED
@@ -2705,7 +2729,8 @@ class DownloadManager(
             start = 0,
             end = Long.MAX_VALUE,
             partFile = partFile,
-            headers = headers
+            headers = headers,
+            cloud = DownloadPlatform.isCloud(task.platform)
         ) { bytes ->
             speedLimiter.awaitAllow(bytes)
             val new = downloaded.addAndGet(bytes)
@@ -3393,8 +3418,8 @@ class DownloadManager(
                 headers = headers,
                 preempt = null,
                 contentDigest = null,
-                onBytes = onBytes
-            )
+                cloud = DownloadPlatform.isCloud(task.platform)
+            ) { bytes -> onBytes(bytes) }
             if (result == ChunkResult.RANGE_IGNORED) {
                 // 服务器忽略 Range：完整 GET 从头写（downloadFull 会先截断旧内容）
                 downloaded.set(0L)

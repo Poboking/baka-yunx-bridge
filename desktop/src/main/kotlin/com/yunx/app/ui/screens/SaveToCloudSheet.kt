@@ -37,8 +37,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import com.yunx.app.ui.SnackbarController
 import com.yunx.app.ui.GlobalSnackbarHost
+import com.yunx.app.ui.components.CloudMessageHandler
 import com.yunx.app.ui.resolve.BackToParentItem
 import com.yunx.app.ui.resolve.CrumbBar
 import com.yunx.app.ui.resolve.ShareFileRow
@@ -66,13 +66,8 @@ fun SaveToCloudSheet(
         cloudViewModel.loadRoot()
     }
 
-    // 转存结果提示
-    LaunchedEffect(message) {
-        if (message != null) {
-            SnackbarController.show(message)
-            resolveViewModel.consumeSaveMessage()
-        }
-    }
+    // 转存结果提示：失败走弹窗，成功走 Snackbar
+    CloudMessageHandler(message, resolveViewModel::consumeSaveMessage)
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 

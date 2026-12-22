@@ -11,6 +11,7 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import kotlin.reflect.KClass
 import com.yunx.app.data.download.DownloadManager
 import com.yunx.app.data.download.DownloadPlatform
+import com.yunx.app.data.download.cloudBatchMessage
 import com.yunx.app.data.network.LanzouApi
 import com.yunx.app.data.network.LanzouConstants
 import com.yunx.app.data.network.model.DownloadLink
@@ -289,6 +290,8 @@ class LanzouCloudViewModel(
                     return@launch
                 }
                 var okCount = 0
+                var failCount = 0
+                var firstError: String? = null
                 tasks.forEachIndexed { index, (file, relPath, info) ->
                     if (downloadCancelRequested) return@forEachIndexed
                     folderProgress = "正在加入下载 ${index + 1}/${tasks.size}"
@@ -304,6 +307,9 @@ class LanzouCloudViewModel(
                             saveDir = saveDir
                         )
                         okCount++
+                    }.onFailure {
+                        failCount++
+                        if (firstError == null) firstError = it.message ?: it.javaClass.simpleName
                     }
                 }
                 if (downloadCancelRequested) {
@@ -311,7 +317,7 @@ class LanzouCloudViewModel(
                     actionFile = null
                     return@launch
                 }
-                cloudMessage = "已加入 $okCount 个下载任务"
+                cloudMessage = cloudBatchMessage(okCount, failCount, firstError)
                 actionFile = null
             } catch (e: Exception) {
                 cloudMessage = e.message ?: "下载文件夹失败"
@@ -525,6 +531,8 @@ class LanzouCloudViewModel(
                     return@launch
                 }
                 var okCount = 0
+                var failCount = 0
+                var firstError: String? = null
                 tasks.forEachIndexed { index, (file, relPath, info) ->
                     if (downloadCancelRequested) return@forEachIndexed
                     folderProgress = "正在加入下载 ${index + 1}/${tasks.size}"
@@ -544,6 +552,9 @@ class LanzouCloudViewModel(
                             saveDir = saveDir
                         )
                         okCount++
+                    }.onFailure {
+                        failCount++
+                        if (firstError == null) firstError = it.message ?: it.javaClass.simpleName
                     }
                 }
                 if (downloadCancelRequested) {
@@ -551,7 +562,7 @@ class LanzouCloudViewModel(
                     exitMultiSelect()
                     return@launch
                 }
-                cloudMessage = "已加入 $okCount 个下载任务"
+                cloudMessage = cloudBatchMessage(okCount, failCount, firstError)
                 exitMultiSelect()
             } catch (e: Exception) {
                 cloudMessage = e.message ?: "批量下载失败"

@@ -11,6 +11,7 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import kotlin.reflect.KClass
 import com.yunx.app.data.download.DownloadManager
 import com.yunx.app.data.download.DownloadPlatform
+import com.yunx.app.data.download.cloudBatchMessage
 import com.yunx.app.data.network.BaiduApi
 import com.yunx.app.data.network.BaiduConstants
 import com.yunx.app.data.network.model.DownloadLink
@@ -258,6 +259,8 @@ class BaiduCloudViewModel(
                     return@launch
                 }
                 var okCount = 0
+                var failCount = 0
+                var firstError: String? = null
                 tasks.forEachIndexed { index, (file, relPath) ->
                     // 用户点击「中断」：跳过剩余项（已入队任务保留下载）
                     if (downloadCancelRequested) return@forEachIndexed
@@ -273,6 +276,9 @@ class BaiduCloudViewModel(
                             saveDir = saveDir
                         )
                         okCount++
+                    }.onFailure {
+                        failCount++
+                        if (firstError == null) firstError = it.message ?: it.javaClass.simpleName
                     }
                 }
                 if (downloadCancelRequested) {
@@ -280,7 +286,7 @@ class BaiduCloudViewModel(
                     actionFile = null
                     return@launch
                 }
-                cloudMessage = "已加入 $okCount 个下载任务"
+                cloudMessage = cloudBatchMessage(okCount, failCount, firstError)
                 actionFile = null
             } catch (e: Exception) {
                 cloudMessage = e.message ?: "下载文件夹失败"
@@ -514,6 +520,7 @@ class BaiduCloudViewModel(
                 }
                 var okCount = 0
                 var failCount = 0
+                var firstError: String? = null
                 tasks.forEachIndexed { index, (file, relPath) ->
                     // 用户点击「中断」：跳过剩余项（已入队任务保留下载）
                     if (downloadCancelRequested) return@forEachIndexed
@@ -529,6 +536,9 @@ class BaiduCloudViewModel(
                             saveDir = saveDir
                         )
                         okCount++
+                    }.onFailure {
+                        failCount++
+                        if (firstError == null) firstError = it.message ?: it.javaClass.simpleName
                     }
                 }
                 if (downloadCancelRequested) {
@@ -536,11 +546,7 @@ class BaiduCloudViewModel(
                     exitMultiSelect()
                     return@launch
                 }
-                cloudMessage = if (failCount > 0) {
-                    "已加入 $okCount 个下载任务（$failCount 个失败）"
-                } else {
-                    "已加入 $okCount 个下载任务"
-                }
+                cloudMessage = cloudBatchMessage(okCount, failCount, firstError)
                 exitMultiSelect()
             } catch (e: Exception) {
                 cloudMessage = e.message ?: "批量下载失败"

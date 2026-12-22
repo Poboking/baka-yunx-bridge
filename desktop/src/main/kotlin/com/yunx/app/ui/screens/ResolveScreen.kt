@@ -79,6 +79,9 @@ import com.yunx.app.data.network.video.VideoLinkParser
 import com.yunx.app.data.network.SharePlatform
 import com.yunx.app.data.network.model.ShareFile
 import com.yunx.app.ui.SnackbarController
+import com.yunx.app.data.download.CloudIssue
+import com.yunx.app.data.download.CloudIssueClassifier
+import com.yunx.app.ui.components.CloudIssueDialog
 import com.yunx.app.ui.components.GitHubMarkdownImageTransformer
 import com.yunx.app.ui.components.rememberDownloadDirPicker
 import com.yunx.app.ui.resolve.DownloadLinkDialog
@@ -144,6 +147,8 @@ fun ResolveScreen(
     var pwdEdited by rememberSaveable { mutableStateOf(false) }
     // 链接历史弹窗可见性（输入页 / 详情页都可触发，故挂载在父层）
     var showHistory by remember { mutableStateOf(false) }
+    // 网盘解析/取链/下载错误弹窗
+    var issueDialog by remember { mutableStateOf<CloudIssue?>(null) }
 
     // 输入分流：磁力 / ed2k / 种子文件交给下载页；视频链接交给视频解析页；其余走网盘/GitHub 解析
     val resolveLink: (String, String?) -> Unit = { text, code ->
@@ -216,10 +221,15 @@ fun ResolveScreen(
         }
     }
 
-    // 下载错误提示
+    // 下载错误提示：失败类弹窗，只有用户主动中断等提示继续走 Snackbar
     LaunchedEffect(downloadError) {
         downloadError?.let {
-            SnackbarController.show(it)
+            val issue = CloudIssueClassifier.issueOrNull(it)
+            if (issue != null) {
+                issueDialog = issue
+            } else {
+                SnackbarController.show(it)
+            }
             viewModel.consumeDownloadError()
         }
     }
@@ -488,6 +498,14 @@ fun ResolveScreen(
         },
         onDelete = { viewModel.deleteLinkHistory(it) },
         onClear = { viewModel.clearLinkHistory() }
+    )
+
+    CloudIssueDialog(
+        issue = issueDialog ?: viewModel.errorAlert,
+        onDismiss = {
+            issueDialog = null
+            viewModel.dismissErrorAlert()
+        }
     )
 }
 

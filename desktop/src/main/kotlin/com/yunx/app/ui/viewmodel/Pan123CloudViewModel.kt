@@ -11,6 +11,7 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import kotlin.reflect.KClass
 import com.yunx.app.data.download.DownloadManager
 import com.yunx.app.data.download.DownloadPlatform
+import com.yunx.app.data.download.cloudBatchMessage
 import com.yunx.app.data.network.Pan123Api
 import com.yunx.app.data.network.Pan123Constants
 import com.yunx.app.data.network.model.DownloadLink
@@ -254,12 +255,15 @@ class Pan123CloudViewModel(
                     return@launch
                 }
                 var okCount = 0
+                var failCount = 0
+                var firstError: String? = null
                 tasks.forEachIndexed { index, (file, relPath) ->
                     // 用户点击「中断」：跳过剩余项（已入队任务保留下载）
                     if (downloadCancelRequested) return@forEachIndexed
                     folderProgress = "正在加入下载 ${index + 1}/${tasks.size}"
                     runCatching {
-                        val link = api.getDownloadLink(file, tk) ?: return@runCatching
+                        val link = api.getDownloadLink(file, tk)
+                            ?: throw IllegalStateException("获取下载链接失败，文件可能已失效")
                         downloadManager.enqueue(
                             url = link.downloadUrl,
                             fileName = relPath,
@@ -269,6 +273,9 @@ class Pan123CloudViewModel(
                             saveDir = saveDir
                         )
                         okCount++
+                    }.onFailure {
+                        failCount++
+                        if (firstError == null) firstError = it.message ?: it.javaClass.simpleName
                     }
                 }
                 if (downloadCancelRequested) {
@@ -276,7 +283,7 @@ class Pan123CloudViewModel(
                     actionFile = null
                     return@launch
                 }
-                cloudMessage = "已加入 $okCount 个下载任务"
+                cloudMessage = cloudBatchMessage(okCount, failCount, firstError)
                 actionFile = null
             } catch (e: Exception) {
                 cloudMessage = e.message ?: "下载文件夹失败"
@@ -486,12 +493,15 @@ class Pan123CloudViewModel(
                     return@launch
                 }
                 var okCount = 0
+                var failCount = 0
+                var firstError: String? = null
                 tasks.forEachIndexed { index, (file, relPath) ->
                     // 用户点击「中断」：跳过剩余项（已入队任务保留下载）
                     if (downloadCancelRequested) return@forEachIndexed
                     folderProgress = "正在加入下载 ${index + 1}/${tasks.size}"
                     runCatching {
-                        val link = api.getDownloadLink(file, tk) ?: return@runCatching
+                        val link = api.getDownloadLink(file, tk)
+                            ?: throw IllegalStateException("获取下载链接失败，文件可能已失效")
                         downloadManager.enqueue(
                             url = link.downloadUrl,
                             fileName = if (relPath.contains('/')) relPath else file.fname.ifBlank { link.filename },
@@ -501,6 +511,9 @@ class Pan123CloudViewModel(
                             saveDir = saveDir
                         )
                         okCount++
+                    }.onFailure {
+                        failCount++
+                        if (firstError == null) firstError = it.message ?: it.javaClass.simpleName
                     }
                 }
                 if (downloadCancelRequested) {
@@ -508,7 +521,7 @@ class Pan123CloudViewModel(
                     exitMultiSelect()
                     return@launch
                 }
-                cloudMessage = "已加入 $okCount 个下载任务"
+                cloudMessage = cloudBatchMessage(okCount, failCount, firstError)
                 exitMultiSelect()
             } catch (e: Exception) {
                 cloudMessage = e.message ?: "批量下载失败"

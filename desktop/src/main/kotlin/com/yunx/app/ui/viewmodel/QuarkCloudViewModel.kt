@@ -11,6 +11,7 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import kotlin.reflect.KClass
 import com.yunx.app.data.download.DownloadManager
 import com.yunx.app.data.download.DownloadPlatform
+import com.yunx.app.data.download.cloudBatchMessage
 import com.yunx.app.data.network.QuarkApi
 import com.yunx.app.data.network.model.DownloadLink
 import com.yunx.app.data.network.model.ShareFile
@@ -284,12 +285,15 @@ class QuarkCloudViewModel(
                     return@launch
                 }
                 var okCount = 0
+                var failCount = 0
+                var firstError: String? = null
                 tasks.forEachIndexed { index, (file, relPath) ->
                     // 用户点击「中断」：跳过剩余项（已入队任务保留下载）
                     if (downloadCancelRequested) return@forEachIndexed
                     folderProgress = "正在加入下载 ${index + 1}/${tasks.size}"
                     runCatching {
-                        val link = api.getDownloadLink(file.fid, cookie) ?: return@runCatching
+                        val link = api.getDownloadLink(file.fid, cookie)
+                            ?: throw IllegalStateException("获取下载链接失败，文件可能已失效")
                         val effectiveUrl = com.yunx.app.data.network.QuarkCdn.fastest(link.downloadUrl, cookie)
                         downloadManager.enqueue(
                             url = effectiveUrl,
@@ -300,6 +304,9 @@ class QuarkCloudViewModel(
                             saveDir = saveDir
                         )
                         okCount++
+                    }.onFailure {
+                        failCount++
+                        if (firstError == null) firstError = it.message ?: it.javaClass.simpleName
                     }
                 }
                 if (downloadCancelRequested) {
@@ -307,7 +314,7 @@ class QuarkCloudViewModel(
                     actionFile = null
                     return@launch
                 }
-                cloudMessage = "已加入 $okCount 个下载任务"
+                cloudMessage = cloudBatchMessage(okCount, failCount, firstError)
                 actionFile = null
             } catch (e: Exception) {
                 cloudMessage = e.message ?: "下载文件夹失败"
@@ -570,12 +577,14 @@ class QuarkCloudViewModel(
                 }
                 var okCount = 0
                 var failCount = 0
+                var firstError: String? = null
                 tasks.forEachIndexed { index, (file, relPath) ->
                     // 用户点击「中断」：跳过剩余项（已入队任务保留下载）
                     if (downloadCancelRequested) return@forEachIndexed
                     folderProgress = "正在加入下载 ${index + 1}/${tasks.size}"
                     runCatching {
-                        val link = api.getDownloadLink(file.fid, cookie) ?: return@runCatching
+                        val link = api.getDownloadLink(file.fid, cookie)
+                            ?: throw IllegalStateException("获取下载链接失败，文件可能已失效")
                         val effectiveUrl = com.yunx.app.data.network.QuarkCdn.fastest(link.downloadUrl, cookie)
                         downloadManager.enqueue(
                             url = effectiveUrl,
@@ -586,6 +595,9 @@ class QuarkCloudViewModel(
                             saveDir = saveDir
                         )
                         okCount++
+                    }.onFailure {
+                        failCount++
+                        if (firstError == null) firstError = it.message ?: it.javaClass.simpleName
                     }
                 }
                 if (downloadCancelRequested) {
@@ -593,11 +605,7 @@ class QuarkCloudViewModel(
                     exitMultiSelect()
                     return@launch
                 }
-                cloudMessage = if (failCount > 0) {
-                    "已加入 $okCount 个下载任务（$failCount 个失败）"
-                } else {
-                    "已加入 $okCount 个下载任务"
-                }
+                cloudMessage = cloudBatchMessage(okCount, failCount, firstError)
                 exitMultiSelect()
                 // 批量下载不自动切页：保持网盘页显示处理中弹窗（单文件下载才切到下载页）
             } catch (e: Exception) {

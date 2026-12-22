@@ -130,6 +130,7 @@ import com.yunx.app.ui.clipboard.ClipboardLinkController
 import com.yunx.app.ui.clipboard.ClipboardLinkDetector
 import com.yunx.app.ui.clipboard.ClipboardLinkPopup
 import com.yunx.app.ui.components.BrowserHookController
+import com.yunx.app.ui.components.CloudFailureAlertsDialog
 import com.yunx.app.ui.components.FadeAlertDialog
 import com.yunx.app.ui.components.OverlayDialogHost
 import com.yunx.app.ui.login.BaiduLoginScreen
@@ -1470,6 +1471,9 @@ fun MainScreen(
         // 下载完成后关机：全部任务结束时弹倒计时确认（可取消）。放在 MainScreen 根部而非下载页，
         // 这样切到别的 Tab（下载页被销毁）时仍能看到并取消倒计时；判定逻辑在 DownloadViewModel。
         DownloadShutdownDialog(downloadViewModel)
+
+        // 网盘下载失败（直链失效/资源被删/登录过期/限流等）：全局弹窗，不依赖当前所在页面
+        CloudFailureAlertsDialog(downloadViewModel)
 
         // GitHub Token 配置弹窗（网盘页入口）：AES-GCM 加密存储，输入用密码可见性切换
         if (showGitHubTokenDialog) {

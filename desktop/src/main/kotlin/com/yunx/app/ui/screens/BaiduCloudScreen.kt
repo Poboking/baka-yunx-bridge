@@ -1,6 +1,6 @@
 package com.yunx.app.ui.screens
 
-import com.yunx.app.ui.SnackbarController
+import com.yunx.app.ui.components.CloudMessageHandler
 import com.yunx.app.ui.BackHandler
 import com.yunx.app.ui.theme.Motion
 import com.yunx.app.ui.theme.animateItemIfAllowed
@@ -145,12 +145,7 @@ fun BaiduCloudScreen(
         }
     }
 
-    LaunchedEffect(viewModel.cloudMessage) {
-        viewModel.cloudMessage?.let {
-            SnackbarController.show(it)
-            viewModel.consumeMessage()
-        }
-    }
+    CloudMessageHandler(viewModel.cloudMessage, viewModel::consumeMessage)
 
     LaunchedEffect(viewModel.downloadTriggered) {
         if (viewModel.downloadTriggered > 0) {

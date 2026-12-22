@@ -116,13 +116,19 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
 
     // ---------- 总大小探测 ----------
 
-    suspend fun getTotalSize(url: String, headers: Map<String, String>): Long? = withContext(DownloadManager.chunkIoDispatcher) {
-        val withRange = probeSize(url, headers, withRange = true)
-        if (withRange != null) return@withContext withRange
-        probeSize(url, headers, withRange = false)
-    }
+    suspend fun getTotalSize(url: String, headers: Map<String, String>, cloud: Boolean = false): Long? =
+        withContext(DownloadManager.chunkIoDispatcher) {
+            val withRange = probeSize(url, headers, withRange = true, cloud = cloud)
+            if (withRange != null) return@withContext withRange
+            probeSize(url, headers, withRange = false, cloud = cloud)
+        }
 
-    private suspend fun probeSize(url: String, headers: Map<String, String>, withRange: Boolean): Long? =
+    private suspend fun probeSize(
+        url: String,
+        headers: Map<String, String>,
+        withRange: Boolean,
+        cloud: Boolean = false
+    ): Long? =
         withContext(DownloadManager.chunkIoDispatcher) {
             val request = Request.Builder()
                 .url(url)
@@ -137,8 +143,12 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
                 runCatching {
                     call.execute().use { response ->
                         Log.d(TAG, "getTotalSize: range=$withRange code=${response.code} ct=${response.header("Content-Type")} origin=${LogRedactor.url(url)}")
+                        val html = response.header("Content-Type").orEmpty().contains("text/html", ignoreCase = true)
+                        if (cloud && (html || response.code in setOf(401, 403, 404, 410, 429))) {
+                            throw CloudAccessException(CloudIssueClassifier.fromHttp(response.code, html = html))
+                        }
                         // ★ 防盗链/过期/错误页（HTML）直接视为无法取大小，回退流式/单流
-                        if (response.header("Content-Type").orEmpty().contains("text/html", ignoreCase = true)) {
+                        if (html) {
                             return@use null
                         }
                         if (!response.isSuccessful) return@use null
@@ -152,7 +162,10 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
                             response.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0 }
                         }
                     }
-                }.getOrNull()
+                }.getOrElse { e ->
+                    if (e is CloudAccessException) throw e
+                    null
+                }
             } finally { cancelHandle?.dispose() }
         }
 
@@ -183,6 +196,8 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
         contentDigest: MessageDigest? = null,
         /** 调用方给这片起的名字（如 `m12` / `seg@1234`）：登记进 `activeChunkCalls`，供「重连」主动掐断 */
         chunkKey: String = "",
+        /** 网盘单连接：4xx/HTML 立即抛出具体原因，不再反复重试 */
+        cloud: Boolean = false,
         onBytes: suspend (Long) -> Unit
     ): ChunkResult = withContext(DownloadManager.chunkIoDispatcher) {
         val attempts = CHUNK_RETRIES + RANGE_RETRIES
@@ -199,7 +214,7 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
             val res = try {
                 doChunkAttempt(
                     taskId, url, from, end, unknownTotal, partFile, headers, chunkKey, existing, preempt,
-                    contentDigest, onBytes
+                    contentDigest, cloud, onBytes
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -256,6 +271,7 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
         existing: Long,
         preempt: AtomicBoolean?,
         contentDigest: MessageDigest?,
+        cloud: Boolean,
         onBytes: suspend (Long) -> Unit
     ): ChunkResult {
         val request = Request.Builder()
@@ -272,9 +288,10 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
         val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
         try {
             return call.execute().use { response ->
-                // 防盗链/广告回退页：直接判失败
+                // 防盗链/广告回退页/过期页：直接判失败；网盘直接抛出分类原因
                 if (response.header("Content-Type").orEmpty().contains("text/html", ignoreCase = true)) {
                     Log.w(TAG, "downloadChunk: task=$taskId 返回 text/html（疑似广告/错误页），终止")
+                    if (cloud) throw CloudAccessException(CloudIssueClassifier.fromHttp(response.code, html = true))
                     return@use ChunkResult.FAILED
                 }
                 when (val code = response.code) {
@@ -303,6 +320,9 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
                     }
                     else -> {
                         Log.w(TAG, "downloadChunk: task=$taskId 非预期状态码 $code")
+                        if (cloud && code in setOf(401, 403, 404, 410, 429)) {
+                            throw CloudAccessException(CloudIssueClassifier.fromHttp(code))
+                        }
                         ChunkResult.FAILED
                     }
                 }
@@ -559,9 +579,14 @@ class ChunkDownloader(private val clientProvider: () -> OkHttpClient) {
                 // ★ 最终响应若是 HTML（防盗链/过期/错误页），直接失败，绝不存盘
                 if (response.header("Content-Type").orEmpty().contains("text/html", ignoreCase = true)) {
                     Log.w(TAG, "downloadFull: task=$taskId 返回 text/html（疑似过期/防盗链/错误页），终止")
-                    throw IllegalStateException("下载失败：链接已失效或需要 Referer（返回 HTML 页）")
+                    throw CloudAccessException(CloudIssueClassifier.fromHttp(response.code, html = true))
                 }
-                if (!response.isSuccessful) throw IllegalStateException("下载失败 HTTP ${response.code}")
+                if (!response.isSuccessful) {
+                    if (response.code in setOf(401, 403, 404, 410, 429)) {
+                        throw CloudAccessException(CloudIssueClassifier.fromHttp(response.code))
+                    }
+                    throw IllegalStateException("下载失败 HTTP ${response.code}")
+                }
                 val body = response.body ?: return@use false
                 // 已知总大小时写时硬截断：服务器多给/Content-Range 偏差的字节直接丢弃，文件永不膨胀
                 val expected = if (total > 0) (total - existing).coerceAtLeast(0) else -1L

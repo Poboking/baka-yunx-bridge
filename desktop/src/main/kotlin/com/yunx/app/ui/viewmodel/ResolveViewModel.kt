@@ -14,6 +14,8 @@ import com.yunx.app.data.db.BookmarkDao
 import com.yunx.app.data.db.BookmarkEntity
 import com.yunx.app.data.db.LinkHistoryDao
 import com.yunx.app.data.db.LinkHistoryEntity
+import com.yunx.app.data.download.CloudIssue
+import com.yunx.app.data.download.CloudIssueClassifier
 import com.yunx.app.data.download.DownloadManager
 import com.yunx.app.data.download.DownloadPlatform
 import com.yunx.app.data.network.BaiduConstants
@@ -152,6 +154,19 @@ class ResolveViewModel(
 
     var downloadError by mutableStateOf<String?>(null)
     private set
+
+    /** 解析失败弹窗（分享失效/提取码错误/登录过期等）；消费后清空 */
+    var errorAlert by mutableStateOf<CloudIssue?>(null)
+        private set
+
+    fun dismissErrorAlert() {
+        errorAlert = null
+    }
+
+    private fun setResolveError(message: String, alert: Boolean = false) {
+        uiState = ResolveUiState.Error(message)
+        if (alert) errorAlert = CloudIssueClassifier.classify(message)
+    }
 
     /** 获取下载直链中（UI 显示加载弹窗） */
     var isFetchingDownloadLink by mutableStateOf(false)
@@ -445,6 +460,8 @@ class ResolveViewModel(
                     return@launch
                 }
                 var okCount = 0
+                var failCount = 0
+                var firstFailReason: String? = null
                 var interrupted = false
                 // 整批空间预算校验：进入循环前把选中项大小一次性求和，只查一次配额；
                 // 必须在循环外做，错误才不会被循环内的 runCatching 吞掉（否则表现为「少转存了一项」且无提示）
@@ -501,10 +518,19 @@ class ResolveViewModel(
                                 )
                             }
                         }
-                    }.onSuccess { okCount++ }
+                    }.onSuccess { okCount++ }.onFailure { e ->
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        failCount++
+                        if (firstFailReason == null) firstFailReason = e.message ?: e.javaClass.simpleName
+                    }
                 }
                 if (!interrupted) {
-                    downloadError = if (okCount > 0) "已转存 $okCount 项到${platformName()}" else "转存失败"
+                    val reason = firstFailReason?.let { CloudIssueClassifier.classify(it).message }.orEmpty()
+                    downloadError = when {
+                        failCount == 0 -> "已转存 $okCount 项到${platformName()}"
+                        okCount == 0 -> "$failCount 个文件转存失败：$reason"
+                        else -> "已转存 $okCount 项，$failCount 项失败：$reason"
+                    }
                 }
                 exitMultiSelect()
             } finally {
@@ -854,6 +880,7 @@ class ResolveViewModel(
             startGitHubResolve(github)
             return
         }
+        errorAlert = null
         viewModelScope.launch {
             uiState = ResolveUiState.Loading
             // 中文口令兜底（既不是分享链接、也不是 GitHub 链接）：**先迅雷，迅雷没给出可用链接再问星海**。
@@ -923,6 +950,9 @@ class ResolveViewModel(
                     prefillRequest = lastResolveInput
                     // 游客模式失败时补一句可执行的引导，而不是只抛服务端原文
                     uiState = ResolveUiState.Error(
+                        if (isGuest) "$msg（当前未登录，可到「网盘」页登录${platformName()}后重试）" else msg
+                    )
+                    errorAlert = CloudIssueClassifier.classify(
                         if (isGuest) "$msg（当前未登录，可到「网盘」页登录${platformName()}后重试）" else msg
                     )
                 }
@@ -1651,6 +1681,7 @@ class ResolveViewModel(
         githubParentFullName = null
         githubBadges = emptyMap()
         isGuest = false
+        errorAlert = null
         uiState = ResolveUiState.Idle
     }
 
@@ -2022,7 +2053,7 @@ class ResolveViewModel(
             .onFailure { e ->
                 // 同 createSession 失败：回填原文，便于用户补提取码后重试
                 prefillRequest = lastResolveInput
-                uiState = ResolveUiState.Error(e.message ?: "获取文件列表失败")
+                setResolveError(e.message ?: "获取文件列表失败", alert = true)
             }
     }
 

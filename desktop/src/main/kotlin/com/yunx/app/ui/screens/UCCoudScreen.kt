@@ -1,6 +1,6 @@
 package com.yunx.app.ui.screens
 
-import com.yunx.app.ui.SnackbarController
+import com.yunx.app.ui.components.CloudMessageHandler
 import com.yunx.app.ui.BackHandler
 import com.yunx.app.ui.components.rememberDownloadDirPicker
 import com.yunx.app.ui.theme.Motion
@@ -118,12 +118,7 @@ fun UCCoudScreen(
     // 新建文件夹弹窗（窗口内覆盖层）
     var showCreateFolder by remember { mutableStateOf(false) }
 
-    LaunchedEffect(viewModel.cloudMessage) {
-        viewModel.cloudMessage?.let {
-            SnackbarController.show(it)
-            viewModel.consumeMessage()
-        }
-    }
+    CloudMessageHandler(viewModel.cloudMessage, viewModel::consumeMessage)
 
     // 下载入队后切到下载页（一次性消费）
     LaunchedEffect(viewModel.downloadTriggered) {

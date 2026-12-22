@@ -6,8 +6,12 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import kotlin.reflect.KClass
 import com.yunx.app.data.db.DownloadTaskEntity
+import com.yunx.app.data.download.CloudDownloadAlert
+import com.yunx.app.data.download.CloudIssue
+import com.yunx.app.data.download.CloudIssueClassifier
 import com.yunx.app.data.download.DownloadDebugLog
 import com.yunx.app.data.download.DownloadManager
+import com.yunx.app.data.download.DownloadPlatform
 import com.yunx.app.data.download.DownloadStats
 import com.yunx.app.data.prefs.SettingsRepository
 import com.yunx.app.ui.SnackbarController
@@ -22,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -32,6 +37,7 @@ class DownloadViewModel(private val manager: DownloadManager) : ViewModel() {
 
     private val settings = SettingsRepository()
 
+    /** 实际监控流：下载页展示用（空列表兜底），网盘失败弹窗用同一个 manager.tasks 流。 */
     val tasks: StateFlow<List<DownloadTaskEntity>> = manager.tasks
         .stateIn(
             scope = viewModelScope,
@@ -41,6 +47,49 @@ class DownloadViewModel(private val manager: DownloadManager) : ViewModel() {
 
     /** 实时下载统计：任务 id → 速度/剩余时间/线程数 */
     val stats: StateFlow<Map<Long, DownloadStats>> = manager.stats
+
+    // ---------- 网盘失败弹窗 ----------
+    private val _cloudFailureAlerts = MutableStateFlow<List<CloudDownloadAlert>>(emptyList())
+    val cloudFailureAlerts: StateFlow<List<CloudDownloadAlert>> = _cloudFailureAlerts.asStateFlow()
+    private val knownCloudFailures = mutableMapOf<Long, String>()
+    private var cloudFailureBaselineSeeded = false
+
+    fun dismissCloudFailureAlerts() {
+        _cloudFailureAlerts.value = emptyList()
+    }
+
+    private fun publishCloudFailure(task: DownloadTaskEntity, issue: CloudIssue? = null) {
+        val resolved = issue ?: CloudIssueClassifier.classify(task.errorMsg, task.platform)
+        val alert = CloudDownloadAlert(
+            taskId = task.id,
+            fileName = task.fileName,
+            platform = task.platform,
+            issue = resolved,
+            shareUrl = task.shareUrl
+        )
+        _cloudFailureAlerts.update { current ->
+            if (current.any { it.taskId == alert.taskId }) current else current + alert
+        }
+    }
+
+    /** status 与 errorMsg 分两次落库：先到 FAILED+空原因时不弹，等真正原因写入后只弹一次。 */
+    private fun refreshCloudFailure(task: DownloadTaskEntity) {
+        val resolved = CloudIssueClassifier.classify(task.errorMsg, task.platform)
+        _cloudFailureAlerts.update { current ->
+            val index = current.indexOfFirst { it.taskId == task.id }
+            if (index < 0) {
+                current
+            } else {
+                current.toMutableList().also {
+                    it[index] = it[index].copy(
+                        fileName = task.fileName,
+                        issue = resolved,
+                        shareUrl = task.shareUrl
+                    )
+                }
+            }
+        }
+    }
 
     /** 添加下载任务（headers 可携带 Referer/Cookie 等；platform 用于按平台应用下载线程数） */
     fun enqueue(
@@ -62,11 +111,15 @@ class DownloadViewModel(private val manager: DownloadManager) : ViewModel() {
 
     fun remove(id: Long, deleteLocal: Boolean = false) = manager.remove(id, deleteLocal)
 
-    /** 重新下载：校验直链有效性后新建任务（直链过期时提示） */
+    /** 重新下载：校验直链有效性后新建任务；网盘直链失效时给出对应弹窗 */
     fun redownload(task: DownloadTaskEntity) {
         viewModelScope.launch {
-            val ok = manager.redownload(task.id)
-            SnackbarController.show(if (ok) "已重新加入下载" else "直链已过期，请重新获取下载链接")
+            val issue = manager.redownload(task.id)
+            when {
+                issue == null -> SnackbarController.show("已重新加入下载")
+                DownloadPlatform.isCloud(task.platform) -> publishCloudFailure(task, issue)
+                else -> SnackbarController.show(issue.message)
+            }
         }
     }
 
@@ -120,6 +173,34 @@ class DownloadViewModel(private val manager: DownloadManager) : ViewModel() {
     private var shutdownJob: Job? = null
 
     init {
+        // 新失败（非启动时已存在的旧失败）的网盘任务 → 弹窗；从失败态恢复后再次失败会重新弹。
+        viewModelScope.launch {
+            manager.tasks.collect { list ->
+                val failedCloud = list.filter {
+                    it.status == DownloadTaskEntity.STATUS_FAILED &&
+                        DownloadPlatform.isCloud(it.platform) &&
+                        it.errorMsg.isNotBlank()
+                }
+                val failedIds = failedCloud.map { it.id }.toSet()
+                if (!cloudFailureBaselineSeeded) {
+                    failedCloud.forEach { knownCloudFailures[it.id] = it.errorMsg }
+                    cloudFailureBaselineSeeded = true
+                } else {
+                    knownCloudFailures.keys.retainAll(failedIds)
+                    failedCloud.forEach { task ->
+                        val previous = knownCloudFailures[task.id]
+                        if (previous == null) {
+                            knownCloudFailures[task.id] = task.errorMsg
+                            publishCloudFailure(task)
+                        } else if (previous != task.errorMsg) {
+                            knownCloudFailures[task.id] = task.errorMsg
+                            refreshCloudFailure(task)
+                        }
+                    }
+                }
+            }
+        }
+
         // 开关开启期间才订阅任务流（关闭后不再占用 Room 观察）。
         // 注意：这是**全应用常驻**的观察，与下载页是否显示无关。
         viewModelScope.launch {
