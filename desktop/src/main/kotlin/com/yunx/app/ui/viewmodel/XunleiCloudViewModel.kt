@@ -21,6 +21,7 @@ import com.yunx.app.data.network.model.ShareInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /** 迅雷云盘浏览 UI 状态 */
@@ -73,6 +74,8 @@ class XunleiCloudViewModel(
 
     private val dirStack = ArrayDeque<String>()
     private val nameStack = ArrayDeque<String>()
+    private var loadJob: Job? = null
+    private var moveJob: Job? = null
 
     private val _moveUiState = MutableStateFlow<XunleiCloudUiState>(XunleiCloudUiState.Loading)
     val moveUiState: StateFlow<XunleiCloudUiState> = _moveUiState.asStateFlow()
@@ -97,6 +100,19 @@ class XunleiCloudViewModel(
         dirStack.clear()
         nameStack.clear()
         load("", emptyList())
+    }
+
+    /** 当前是否位于子目录（错误态的「返回」据此回到上一级而不是退出网盘）。 */
+    val canGoBack: Boolean get() = nameStack.isNotEmpty()
+
+    /** 重试当前目录：保留目录层级，不因一次失败把用户退回根目录。 */
+    fun retry() {
+        load(dirStack.lastOrNull() ?: "", nameStack.toList())
+    }
+
+    /** 重试移动目标目录浏览。 */
+    fun retryMove() {
+        moveLoad(moveDirStack.lastOrNull() ?: "", moveNameStack.toList())
     }
 
     fun openFolder(file: ShareFile) {
@@ -203,8 +219,9 @@ class XunleiCloudViewModel(
     }
 
     private fun moveLoad(dirFid: String, pathNames: List<String>) {
+        moveJob?.cancel()
         _moveUiState.value = XunleiCloudUiState.Loading
-        viewModelScope.launch {
+        moveJob = viewModelScope.launch {
             val c = creds()
             if (c == null) {
                 _moveUiState.value = XunleiCloudUiState.Error("请先登录迅雷网盘")
@@ -287,7 +304,7 @@ class XunleiCloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     actionFile = null
                     return@launch
                 }
@@ -540,7 +557,7 @@ class XunleiCloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断批量下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     exitMultiSelect()
                     return@launch
                 }
@@ -625,15 +642,18 @@ class XunleiCloudViewModel(
 
     /** 下拉刷新 */
     fun refresh() {
+        if (refreshing) return
         val current = uiState.value
         if (current !is XunleiCloudUiState.Loaded) {
-            loadRoot()
+            retry()
             return
         }
         refreshing = true
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             val c = creds()
             if (c == null) {
+                cloudMessage = "请先登录迅雷网盘"
                 refreshing = false
                 return@launch
             }
@@ -658,8 +678,9 @@ class XunleiCloudViewModel(
     }
 
     private fun load(dirFid: String, pathNames: List<String>) {
+        loadJob?.cancel()
         _uiState.value = XunleiCloudUiState.Loading
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             val c = creds()
             if (c == null) {
                 _uiState.value = XunleiCloudUiState.Error("请先登录迅雷网盘")

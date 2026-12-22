@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.reflect.KClass
 
@@ -83,6 +84,8 @@ class GuangYaCloudViewModel(
 
     private val dirStack = ArrayDeque<String>()
     private val nameStack = ArrayDeque<String>()
+    private var loadJob: Job? = null
+    private var moveJob: Job? = null
 
     private val _moveUiState = MutableStateFlow<GuangYaCloudUiState>(GuangYaCloudUiState.Loading)
     val moveUiState: StateFlow<GuangYaCloudUiState> = _moveUiState.asStateFlow()
@@ -113,6 +116,19 @@ class GuangYaCloudViewModel(
         dirStack.clear()
         nameStack.clear()
         load(GuangYaConstants.ROOT_PARENT_ID, emptyList())
+    }
+
+    /** 当前是否位于子目录（错误态的「返回」据此回到上一级而不是退出网盘）。 */
+    val canGoBack: Boolean get() = nameStack.isNotEmpty()
+
+    /** 重试当前目录：保留目录层级，不因一次失败把用户退回根目录。 */
+    fun retry() {
+        load(dirStack.lastOrNull() ?: GuangYaConstants.ROOT_PARENT_ID, nameStack.toList())
+    }
+
+    /** 重试移动目标目录浏览。 */
+    fun retryMove() {
+        moveLoad(moveDirStack.lastOrNull() ?: GuangYaConstants.ROOT_PARENT_ID, moveNameStack.toList())
     }
 
     fun openFolder(file: ShareFile) {
@@ -219,8 +235,9 @@ class GuangYaCloudViewModel(
     }
 
     private fun moveLoad(dirId: String, pathNames: List<String>) {
+        moveJob?.cancel()
         _moveUiState.value = GuangYaCloudUiState.Loading
-        viewModelScope.launch {
+        moveJob = viewModelScope.launch {
             try {
                 val files = api.listCloudFiles(token(), dirId).filter { it.isdir }
                 _moveUiState.value = GuangYaCloudUiState.Loaded(files, pathNames, dirId)
@@ -296,7 +313,7 @@ class GuangYaCloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     actionFile = null
                     return@launch
                 }
@@ -520,7 +537,7 @@ class GuangYaCloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断批量下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     exitMultiSelect()
                     return@launch
                 }
@@ -603,13 +620,15 @@ class GuangYaCloudViewModel(
 
     /** 下拉刷新 */
     fun refresh() {
+        if (refreshing) return
         val current = uiState.value
         if (current !is GuangYaCloudUiState.Loaded) {
-            loadRoot()
+            retry()
             return
         }
         refreshing = true
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             try {
                 val files = api.listCloudFiles(token(), current.dirId)
                 _uiState.value = GuangYaCloudUiState.Loaded(files, current.pathNames, current.dirId)
@@ -631,8 +650,9 @@ class GuangYaCloudViewModel(
     }
 
     private fun load(dirId: String, pathNames: List<String>) {
+        loadJob?.cancel()
         _uiState.value = GuangYaCloudUiState.Loading
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             try {
                 val files = api.listCloudFiles(token(), dirId)
                 _uiState.value = GuangYaCloudUiState.Loaded(files, pathNames, dirId)

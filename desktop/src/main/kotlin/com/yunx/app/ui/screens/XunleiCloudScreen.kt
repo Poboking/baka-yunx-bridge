@@ -39,7 +39,6 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -74,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import com.yunx.app.data.network.model.ShareFile
 import com.yunx.app.ui.items.MultiSelectAction
 import com.yunx.app.ui.items.MultiSelectBar
+import com.yunx.app.ui.components.FadeAlertDialog
 import com.yunx.app.ui.components.ScrollToTopButton
 import com.yunx.app.ui.components.rememberDownloadDirPicker
 import com.yunx.app.ui.resolve.DownloadLinkDialog
@@ -102,8 +102,13 @@ fun XunleiCloudScreen(
     val state by viewModel.uiState.collectAsState()
     // 系统返回键 → 子目录返回上一级，根目录返回账号列表（对齐解析页返回行为）
     BackHandler {
-        val s = state
-        if (s is XunleiCloudUiState.Loaded && s.pathNames.isNotEmpty()) viewModel.back() else onExit()
+        // 返回顺序：操作中不响应；多选先退出多选；子目录（含加载失败）回上一级；根目录退出
+        when {
+            viewModel.isOperating -> Unit
+            viewModel.multiSelectMode -> viewModel.exitMultiSelect()
+            viewModel.canGoBack -> viewModel.back()
+            else -> onExit()
+        }
     }
     // 文件列表滚动状态（返回顶部按钮用）
     val listState = rememberLazyListState()
@@ -147,30 +152,14 @@ fun XunleiCloudScreen(
             label = "xunleiCloudState"
         ) { s ->
             when (s) {
-                is XunleiCloudUiState.Loading -> Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) { CircularProgressIndicator() }
+                is XunleiCloudUiState.Loading -> CloudListLoading()
 
-                is XunleiCloudUiState.Error -> Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = s.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 32.dp)
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            OutlinedButton(onClick = onExit) { Text("返回") }
-                            TextButton(onClick = { viewModel.loadRoot() }) { Text("重试") }
-                        }
-                    }
-                }
+                is XunleiCloudUiState.Error -> CloudListError(
+                message = s.message,
+                onBack = { if (viewModel.canGoBack) viewModel.back() else onExit() },
+                onRetry = { viewModel.retry() }
+            )
+
 
                 is XunleiCloudUiState.Loaded -> Box(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
@@ -219,7 +208,7 @@ fun XunleiCloudScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = "共 ${s.files.size} 项",
+                                                    text = if (viewModel.refreshing) "正在刷新…" else "共 ${s.files.size} 项",
                                                     style = MaterialTheme.typography.bodyMedium,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
@@ -232,9 +221,7 @@ fun XunleiCloudScreen(
                                                     tint = MaterialTheme.colorScheme.primary
                                                 )
                                             }
-                                            IconButton(onClick = { viewModel.refresh() }) {
-                                                Icon(imageVector = Icons.Outlined.Refresh, contentDescription = "刷新")
-                                            }
+                                            CloudRefreshButton(refreshing = viewModel.refreshing, onRefresh = { viewModel.refresh() })
                                         }
                                     }
                                     if (!viewModel.multiSelectMode) {
@@ -432,22 +419,13 @@ fun XunleiCloudScreen(
 
     if (showDeleteConfirm) {
         val deleting = if (viewModel.multiSelectMode) "选中的 ${viewModel.selected.size} 项" else "「${viewModel.actionFile?.fname ?: ""}」"
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("删除文件") },
-            text = { Text("确定要删除$deleting 吗？删除后将移入回收站。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDeleteConfirm = false
-                        if (viewModel.multiSelectMode) viewModel.deleteSelected() else viewModel.deleteFile()
-                    }
-                ) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+        CloudDeleteConfirmDialog(
+            visible = true,
+            targetLabel = deleting,
+            onDismiss = { showDeleteConfirm = false },
+            onConfirm = {
+                showDeleteConfirm = false
+                if (viewModel.multiSelectMode) viewModel.deleteSelected() else viewModel.deleteFile()
             }
         )
     }
@@ -463,29 +441,12 @@ fun XunleiCloudScreen(
         )
     }
 
-// 操作执行中加载弹窗（下载文件夹/批量下载显示进度）
-    if (viewModel.isOperating) {
-        AlertDialog(
-            onDismissRequest = { },
-            confirmButton = { },
-            dismissButton = {
-                TextButton(onClick = { viewModel.cancelDownload() }) {
-                    Text("中断", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            title = { Text("处理中") },
-            text = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = viewModel.folderProgress ?: "正在处理，请稍候…",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            }
-        )
-    }
+    // 操作进行中：下载/分享/移动/删除等（仅批量/文件夹下载提供可用的「停止」）
+    CloudOperationDialog(
+        operating = viewModel.isOperating,
+        progress = viewModel.folderProgress,
+        onCancel = { viewModel.cancelDownload() }
+    )
 }
 
 /** 迅雷文件操作菜单：下载/分享/移动/重命名/删除 */
@@ -605,7 +566,8 @@ private fun XunleiRenameDialog(
     onDismiss: () -> Unit
 ) {
     var name by remember { mutableStateOf(file.fname) }
-    AlertDialog(
+    FadeAlertDialog(
+        visible = true,
         onDismissRequest = onDismiss,
         title = { Text("重命名") },
         text = {
@@ -672,15 +634,12 @@ private fun XunleiMoveSheet(
                 label = "xunleiMoveState"
             ) { s ->
                 when (s) {
-                    is XunleiCloudUiState.Loading -> Box(
-                        modifier = Modifier.fillMaxWidth().height(180.dp),
-                        contentAlignment = Alignment.Center
-                    ) { CircularProgressIndicator() }
+                    is XunleiCloudUiState.Loading -> CloudPickerLoading()
 
-                    is XunleiCloudUiState.Error -> Box(
-                        modifier = Modifier.fillMaxWidth().height(140.dp),
-                        contentAlignment = Alignment.Center
-                    ) { Text(s.message, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    is XunleiCloudUiState.Error -> CloudPickerError(
+                        message = s.message,
+                        onRetry = { viewModel.retryMove() }
+                    )
 
                     is XunleiCloudUiState.Loaded -> {
                         val dirs = s.files.filter { it.isdir }
@@ -710,18 +669,20 @@ private fun XunleiMoveSheet(
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
-            val dirName = (moveState as? XunleiCloudUiState.Loaded)?.pathNames?.lastOrNull() ?: "根目录"
+            val loaded = moveState as? XunleiCloudUiState.Loaded
+            val dirName = loaded?.pathNames?.lastOrNull() ?: "根目录"
             Button(
                 onClick = {
                     val to = (moveState as? XunleiCloudUiState.Loaded)?.dirFid ?: "0"
                     if (viewModel.multiSelectMode) viewModel.moveSelected(to) else viewModel.moveFile(to)
                     onDismiss()
                 },
+                enabled = loaded != null,
                 modifier = Modifier.fillMaxWidth().height(50.dp)
             ) {
                 Icon(Icons.Outlined.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("移动到此处（$dirName）")
+                Text(if (loaded != null) "移动到此处（$dirName）" else "移动到此处")
             }
         }
     }

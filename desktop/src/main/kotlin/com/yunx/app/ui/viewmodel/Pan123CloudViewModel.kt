@@ -21,6 +21,7 @@ import com.yunx.app.data.network.model.ShareInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -77,6 +78,8 @@ class Pan123CloudViewModel(
 
     private val dirStack = ArrayDeque<String>()
     private val nameStack = ArrayDeque<String>()
+    private var loadJob: Job? = null
+    private var moveJob: Job? = null
 
     private val _moveUiState = MutableStateFlow<Pan123CloudUiState>(Pan123CloudUiState.Loading)
     val moveUiState: StateFlow<Pan123CloudUiState> = _moveUiState.asStateFlow()
@@ -96,6 +99,19 @@ class Pan123CloudViewModel(
         dirStack.clear()
         nameStack.clear()
         load("0", emptyList())
+    }
+
+    /** 当前是否位于子目录（错误态的「返回」据此回到上一级而不是退出网盘）。 */
+    val canGoBack: Boolean get() = nameStack.isNotEmpty()
+
+    /** 重试当前目录：保留目录层级，不因一次失败把用户退回根目录。 */
+    fun retry() {
+        load(dirStack.lastOrNull() ?: "0", nameStack.toList())
+    }
+
+    /** 重试移动目标目录浏览。 */
+    fun retryMove() {
+        moveLoad(moveDirStack.lastOrNull() ?: "0", moveNameStack.toList())
     }
 
     fun openFolder(file: ShareFile) {
@@ -202,8 +218,9 @@ class Pan123CloudViewModel(
     }
 
     private fun moveLoad(dirId: String, pathNames: List<String>) {
+        moveJob?.cancel()
         _moveUiState.value = Pan123CloudUiState.Loading
-        viewModelScope.launch {
+        moveJob = viewModelScope.launch {
             try {
                 val files = api.listCloudFiles(dirId, token()).first.filter { it.isdir }
                 _moveUiState.value = Pan123CloudUiState.Loaded(files, pathNames, dirId)
@@ -279,7 +296,7 @@ class Pan123CloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     actionFile = null
                     return@launch
                 }
@@ -517,7 +534,7 @@ class Pan123CloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断批量下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     exitMultiSelect()
                     return@launch
                 }
@@ -600,13 +617,15 @@ class Pan123CloudViewModel(
 
     /** 下拉刷新 */
     fun refresh() {
+        if (refreshing) return
         val current = uiState.value
         if (current !is Pan123CloudUiState.Loaded) {
-            loadRoot()
+            retry()
             return
         }
         refreshing = true
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             try {
                 val files = api.listCloudFiles(current.dirId, token()).first
                 _uiState.value = Pan123CloudUiState.Loaded(files, current.pathNames, current.dirId)
@@ -628,8 +647,9 @@ class Pan123CloudViewModel(
     }
 
     private fun load(dirId: String, pathNames: List<String>) {
+        loadJob?.cancel()
         _uiState.value = Pan123CloudUiState.Loading
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             try {
                 val files = api.listCloudFiles(dirId, token()).first
                 _uiState.value = Pan123CloudUiState.Loaded(files, pathNames, dirId)

@@ -3,7 +3,9 @@
 package com.yunx.app.ui.resolve
 
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -11,6 +13,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -32,7 +35,7 @@ import com.yunx.app.ui.components.FadeAlertDialog
 import com.yunx.app.util.DesktopActions
 
 /**
- * 下载直链弹窗：展示文件名与直链（长按直链复制），支持「开始下载」（分片多线程下载）。
+ * 下载直链弹窗：展示文件名与直链，显式提供「复制直链」（长按仍可用），支持「开始下载」。
  * 点「关闭」或弹窗外（管壁）关闭 = 放弃下载，由上层清理临时转存。
  *
  * 使用 FadeAlertDialog（窗口内覆盖层）而非原生 AlertDialog，避免桌面端原生窗口
@@ -49,6 +52,10 @@ fun DownloadLinkDialog(
     onChangeSaveDir: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val copyLink = {
+        DesktopActions.copyToClipboard(link.downloadUrl)
+        SnackbarController.show("下载链接已复制")
+    }
     FadeAlertDialog(
         visible = true,
         onDismissRequest = onDismiss,
@@ -80,10 +87,7 @@ fun DownloadLinkDialog(
                             .padding(12.dp)
                             .combinedClickable(
                                 onClick = {},
-                                onLongClick = {
-                                    DesktopActions.copyToClipboard(link.downloadUrl)
-                                    SnackbarController.show("下载链接已复制")
-                                }
+                                onLongClick = { copyLink() }
                             ),
                         style = MaterialTheme.typography.labelSmall.copy(
                             fontFamily = FontFamily.Monospace,
@@ -95,12 +99,25 @@ fun DownloadLinkDialog(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = copyLink) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("复制直链")
+                    }
+                }
                 Text(
                     text = when {
                         !saveDir.isNullOrBlank() -> "保存到：$saveDir"
                         onChangeSaveDir != null -> "将保存到默认下载目录（可点击下方更改）"
-                        else -> "点击「开始下载」将分片多线程下载并保存到下面的目录"
+                        else -> "点击「开始下载」将保存到下方目录"
                     },
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

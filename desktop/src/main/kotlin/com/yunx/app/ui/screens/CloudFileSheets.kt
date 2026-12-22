@@ -27,7 +27,6 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -62,7 +61,6 @@ import com.yunx.app.data.network.model.ShareExpire
 import com.yunx.app.data.network.model.ShareFile
 import com.yunx.app.ui.SnackbarController
 import com.yunx.app.ui.components.FadeAlertDialog
-import com.yunx.app.ui.GlobalSnackbarHost
 import com.yunx.app.util.DesktopActions
 import com.yunx.app.ui.resolve.BackToParentItem
 import com.yunx.app.ui.resolve.CrumbBar
@@ -400,19 +398,12 @@ private fun MoveStep(
             label = "moveState"
         ) { s ->
             when (s) {
-                is QuarkCloudUiState.Loading -> Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(200.dp),
-                    contentAlignment = Alignment.Center
-                ) { CircularProgressIndicator() }
+                is QuarkCloudUiState.Loading -> CloudPickerLoading()
 
-                is QuarkCloudUiState.Error -> Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(160.dp),
-                    contentAlignment = Alignment.Center
-                ) { Text(s.message, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                is QuarkCloudUiState.Error -> CloudPickerError(
+                    message = s.message,
+                    onRetry = { viewModel.retryMove() }
+                )
 
                 is QuarkCloudUiState.Loaded -> {
                     val dirs = s.files.filter { it.isdir }
@@ -447,14 +438,15 @@ private fun MoveStep(
         }
 
         Spacer(modifier = Modifier.height(16.dp))
-        val dirName = (moveState as? QuarkCloudUiState.Loaded)?.pathNames?.lastOrNull() ?: "根目录"
+        val loaded = moveState as? QuarkCloudUiState.Loaded
+        val dirName = loaded?.pathNames?.lastOrNull() ?: "根目录"
         Button(
             onClick = {
                 val to = (moveState as? QuarkCloudUiState.Loaded)?.dirFid ?: "0"
                 viewModel.moveFile(to)
                 onDone()
             },
-            enabled = !operating,
+            enabled = !operating && loaded != null,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp)
@@ -464,7 +456,7 @@ private fun MoveStep(
             } else {
                 Icon(Icons.Outlined.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("移动到此处（$dirName）")
+                Text(if (loaded != null) "移动到此处（$dirName）" else "移动到此处")
             }
         }
     }
@@ -618,23 +610,14 @@ private fun DeleteStep(
     onBack: () -> Unit,
     onDone: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = { if (!operating) onBack() },
-        title = { Text("删除文件") },
-        text = { Text("确定要删除「${file.fname}」吗？删除后将移入回收站。") },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    viewModel.deleteFile()
-                    onDone()
-                },
-                enabled = !operating
-            ) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onBack) { Text("取消") }
+    CloudDeleteConfirmDialog(
+        visible = true,
+        targetLabel = "「${file.fname}」",
+        confirmEnabled = !operating,
+        onDismiss = { if (!operating) onBack() },
+        onConfirm = {
+            viewModel.deleteFile()
+            onDone()
         }
     )
 }
@@ -666,7 +649,8 @@ internal fun ShareResultDialog(
             append("\n提取码：${info.passcode}")
         }
     }
-    AlertDialog(
+    FadeAlertDialog(
+        visible = true,
         onDismissRequest = onDismiss,
         title = { Text("分享成功") },
         text = {
@@ -694,8 +678,6 @@ internal fun ShareResultDialog(
                         color = MaterialTheme.colorScheme.error
                     )
                 }
-                // Dialog 内提示（AlertDialog 为独立窗口，需自带 Snackbar 宿主）
-                GlobalSnackbarHost()
             }
         },
         confirmButton = {
@@ -1141,19 +1123,12 @@ private fun BatchMoveStep(
             label = "batchMoveState"
         ) { s ->
             when (s) {
-                is QuarkCloudUiState.Loading -> Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(200.dp),
-                    contentAlignment = Alignment.Center
-                ) { CircularProgressIndicator() }
+                is QuarkCloudUiState.Loading -> CloudPickerLoading()
 
-                is QuarkCloudUiState.Error -> Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(160.dp),
-                    contentAlignment = Alignment.Center
-                ) { Text(s.message, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                is QuarkCloudUiState.Error -> CloudPickerError(
+                    message = s.message,
+                    onRetry = { viewModel.retryMove() }
+                )
 
                 is QuarkCloudUiState.Loaded -> {
                     val dirs = s.files.filter { it.isdir }
@@ -1188,14 +1163,15 @@ private fun BatchMoveStep(
         }
 
         Spacer(modifier = Modifier.height(16.dp))
-        val dirName = (moveState as? QuarkCloudUiState.Loaded)?.pathNames?.lastOrNull() ?: "根目录"
+        val loaded = moveState as? QuarkCloudUiState.Loaded
+        val dirName = loaded?.pathNames?.lastOrNull() ?: "根目录"
         Button(
             onClick = {
                 val to = (moveState as? QuarkCloudUiState.Loaded)?.dirFid ?: "0"
                 viewModel.moveSelected(to)
                 onDone()
             },
-            enabled = !operating,
+            enabled = !operating && loaded != null,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(50.dp)
@@ -1205,7 +1181,7 @@ private fun BatchMoveStep(
             } else {
                 Icon(Icons.Outlined.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("移动到此处（$dirName）")
+                Text(if (loaded != null) "移动到此处（$dirName）" else "移动到此处")
             }
         }
     }
@@ -1220,23 +1196,14 @@ private fun BatchDeleteStep(
     onBack: () -> Unit,
     onDone: () -> Unit
 ) {
-    AlertDialog(
-        onDismissRequest = { if (!operating) onBack() },
-        title = { Text("删除文件") },
-        text = { Text("确定要删除选中的 $count 项吗？删除后将移入回收站。") },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    viewModel.deleteSelected()
-                    onDone()
-                },
-                enabled = !operating
-            ) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onBack) { Text("取消") }
+    CloudDeleteConfirmDialog(
+        visible = true,
+        targetLabel = "选中的 $count 项",
+        confirmEnabled = !operating,
+        onDismiss = { if (!operating) onBack() },
+        onConfirm = {
+            viewModel.deleteSelected()
+            onDone()
         }
     )
 }

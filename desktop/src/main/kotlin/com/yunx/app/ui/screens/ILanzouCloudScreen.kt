@@ -110,8 +110,13 @@ fun ILanzouCloudScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     BackHandler {
-        val s = state
-        if (s is ILanzouCloudUiState.Loaded && s.pathNames.isNotEmpty()) viewModel.back() else onExit()
+        // 返回顺序：操作中不响应；多选先退出多选；子目录（含加载失败）回上一级；根目录退出
+        when {
+            viewModel.isOperating -> Unit
+            viewModel.multiSelectMode -> viewModel.exitMultiSelect()
+            viewModel.canGoBack -> viewModel.back()
+            else -> onExit()
+        }
     }
     val listState = rememberLazyListState()
     var showActionSheet by remember { mutableStateOf(false) }
@@ -149,30 +154,14 @@ fun ILanzouCloudScreen(
             label = "ilanzouCloudState"
         ) { s ->
             when (s) {
-                is ILanzouCloudUiState.Loading -> Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) { CircularProgressIndicator() }
+                is ILanzouCloudUiState.Loading -> CloudListLoading()
 
-                is ILanzouCloudUiState.Error -> Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = s.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier.padding(horizontal = 32.dp)
-                        )
-                        Spacer(modifier = Modifier.height(16.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            OutlinedButton(onClick = onExit) { Text("返回") }
-                            TextButton(onClick = { viewModel.loadRoot() }) { Text("重试") }
-                        }
-                    }
-                }
+                is ILanzouCloudUiState.Error -> CloudListError(
+                    message = s.message,
+                    onBack = { if (viewModel.canGoBack) viewModel.back() else onExit() },
+                    onRetry = { viewModel.retry() }
+                )
+
 
                 is ILanzouCloudUiState.Loaded -> Box(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
@@ -221,7 +210,7 @@ fun ILanzouCloudScreen(
                                                     overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
-                                                    text = "共 ${s.files.size} 项",
+                                                    text = if (viewModel.refreshing) "正在刷新…" else "共 ${s.files.size} 项",
                                                     style = MaterialTheme.typography.bodyMedium,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
@@ -233,9 +222,7 @@ fun ILanzouCloudScreen(
                                                     tint = MaterialTheme.colorScheme.primary
                                                 )
                                             }
-                                            IconButton(onClick = { viewModel.refresh() }) {
-                                                Icon(imageVector = Icons.Outlined.Refresh, contentDescription = "刷新")
-                                            }
+                                            CloudRefreshButton(refreshing = viewModel.refreshing, onRefresh = { viewModel.refresh() })
                                         }
                                     }
                                     if (!viewModel.multiSelectMode) {
@@ -422,54 +409,22 @@ fun ILanzouCloudScreen(
     }
 
     // 删除二次确认（窗口内覆盖层）
-    FadeAlertDialog(
+    CloudDeleteConfirmDialog(
         visible = showDeleteConfirm,
-        onDismissRequest = { showDeleteConfirm = false },
-        title = { Text("删除文件") },
-        text = {
-            val deleting = if (viewModel.multiSelectMode) {
-                "选中的 ${viewModel.selected.size} 项"
-            } else {
-                "「${viewModel.actionFile?.fname ?: ""}」"
-            }
-            Text("确定要删除$deleting 吗？")
-        },
-        confirmButton = {
-            TextButton(
-                onClick = {
-                    showDeleteConfirm = false
-                    if (viewModel.multiSelectMode) viewModel.deleteSelected() else viewModel.deleteFile()
-                }
-            ) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+        targetLabel = if (viewModel.multiSelectMode) "选中的 ${viewModel.selected.size} 项" else "「${viewModel.actionFile?.fname ?: ""}」",
+        consequence = "删除后不可恢复。",
+        onDismiss = { showDeleteConfirm = false },
+        onConfirm = {
+            showDeleteConfirm = false
+            if (viewModel.multiSelectMode) viewModel.deleteSelected() else viewModel.deleteFile()
         }
     )
 
-    // 操作执行中加载弹窗（下载文件夹/批量下载显示进度；窗口内覆盖层）
-    FadeAlertDialog(
-        visible = viewModel.isOperating,
-        onDismissRequest = { },
-        title = { Text("处理中") },
-        text = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                Spacer(modifier = Modifier.width(12.dp))
-                Text(
-                    text = viewModel.folderProgress ?: "正在处理，请稍候…",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = { viewModel.cancelDownload() }) {
-                Text("中断", color = MaterialTheme.colorScheme.error)
-            }
-        }
+    // 操作进行中：下载/分享/移动/删除等（仅批量/文件夹下载提供可用的「停止」）
+    CloudOperationDialog(
+        operating = viewModel.isOperating,
+        progress = viewModel.folderProgress,
+        onCancel = { viewModel.cancelDownload() }
     )
 }
 
@@ -733,15 +688,12 @@ private fun ILanzouMoveSheet(
                 label = "ilanzouMoveState"
             ) { s ->
                 when (s) {
-                    is ILanzouCloudUiState.Loading -> Box(
-                        modifier = Modifier.fillMaxWidth().height(180.dp),
-                        contentAlignment = Alignment.Center
-                    ) { CircularProgressIndicator() }
+                    is ILanzouCloudUiState.Loading -> CloudPickerLoading()
 
-                    is ILanzouCloudUiState.Error -> Box(
-                        modifier = Modifier.fillMaxWidth().height(140.dp),
-                        contentAlignment = Alignment.Center
-                    ) { Text(s.message, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    is ILanzouCloudUiState.Error -> CloudPickerError(
+                        message = s.message,
+                        onRetry = { viewModel.retryMove() }
+                    )
 
                     is ILanzouCloudUiState.Loaded -> {
                         val dirs = s.files.filter { it.isdir }
@@ -771,18 +723,20 @@ private fun ILanzouMoveSheet(
                 }
             }
             Spacer(modifier = Modifier.height(16.dp))
-            val dirName = (moveState as? ILanzouCloudUiState.Loaded)?.pathNames?.lastOrNull() ?: "根目录"
+            val loaded = moveState as? ILanzouCloudUiState.Loaded
+            val dirName = loaded?.pathNames?.lastOrNull() ?: "根目录"
             Button(
                 onClick = {
                     val to = (moveState as? ILanzouCloudUiState.Loaded)?.dirId ?: "0"
                     if (viewModel.multiSelectMode) viewModel.moveSelected(to) else viewModel.moveFile(to)
                     onDismiss()
                 },
+                enabled = loaded != null,
                 modifier = Modifier.fillMaxWidth().height(50.dp)
             ) {
                 Icon(Icons.Outlined.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("移动到此处（$dirName）")
+                Text(if (loaded != null) "移动到此处（$dirName）" else "移动到此处")
             }
         }
     }

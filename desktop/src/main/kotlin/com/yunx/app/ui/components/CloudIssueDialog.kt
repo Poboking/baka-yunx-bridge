@@ -20,9 +20,19 @@ import com.yunx.app.data.download.CloudIssueClassifier
 import com.yunx.app.ui.SnackbarController
 import com.yunx.app.ui.viewmodel.DownloadViewModel
 
-/** 单个网盘失败弹窗（窗口内覆盖层；不用原生 AlertDialog）。 */
+/**
+ * 单个网盘失败弹窗（窗口内覆盖层；不用原生 AlertDialog）。
+ * 默认「知道了」；调用方有明确恢复动作时可替换主按钮（如解析失败后重试）。
+ */
 @Composable
-fun CloudIssueDialog(issue: CloudIssue?, onDismiss: () -> Unit) {
+fun CloudIssueDialog(
+    issue: CloudIssue?,
+    onDismiss: () -> Unit,
+    confirmLabel: String = "知道了",
+    onConfirm: (() -> Unit)? = null,
+    secondaryLabel: String? = null,
+    onSecondary: (() -> Unit)? = null
+) {
     var lastIssue by remember { mutableStateOf(issue) }
     if (issue != null) lastIssue = issue
     val shown = issue ?: lastIssue
@@ -54,7 +64,14 @@ fun CloudIssueDialog(issue: CloudIssue?, onDismiss: () -> Unit) {
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("知道了") }
+            TextButton(onClick = onConfirm ?: onDismiss) { Text(confirmLabel) }
+        },
+        dismissButton = if (secondaryLabel != null && onSecondary != null) {
+            {
+                TextButton(onClick = onSecondary) { Text(secondaryLabel) }
+            }
+        } else {
+            null
         }
     )
 }
@@ -78,12 +95,20 @@ fun CloudMessageHandler(message: String?, onConsumed: () -> Unit) {
 
 /** 下载页全局网盘失败弹窗：任务失败后无论当前在哪个 Tab 都能看到对应原因。 */
 @Composable
-fun CloudFailureAlertsDialog(viewModel: DownloadViewModel) {
+fun CloudFailureAlertsDialog(
+    viewModel: DownloadViewModel,
+    onViewDownloads: () -> Unit = {}
+) {
     val alerts by viewModel.cloudFailureAlerts.collectAsState()
     var lastAlerts by remember { mutableStateOf(alerts) }
     if (alerts.isNotEmpty()) lastAlerts = alerts
     val shown = if (alerts.isNotEmpty()) alerts else lastAlerts
     val first = shown.firstOrNull()
+
+    // 仅对瞬时错误提供就地「重新下载」；失效/登录/限流等不提供重试，避免把风控再触发一遍
+    val retryTaskId = alerts.singleOrNull()
+        ?.takeIf { it.issue.kind == CloudFailureKind.NETWORK || it.issue.kind == CloudFailureKind.GENERIC }
+        ?.taskId
 
     val title = when {
         shown.isEmpty() || first == null -> "网盘下载失败"
@@ -122,7 +147,19 @@ fun CloudFailureAlertsDialog(viewModel: DownloadViewModel) {
             }
         },
         confirmButton = {
-            TextButton(onClick = { viewModel.dismissCloudFailureAlerts() }) { Text("知道了") }
+            if (retryTaskId != null) {
+                TextButton(onClick = { viewModel.retryCloudAlert(retryTaskId) }) { Text("重新下载") }
+            } else {
+                TextButton(onClick = { viewModel.dismissCloudFailureAlerts() }) { Text("知道了") }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = {
+                    viewModel.dismissCloudFailureAlerts()
+                    onViewDownloads()
+                }
+            ) { Text("查看下载列表") }
         }
     )
 }

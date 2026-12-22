@@ -36,7 +36,6 @@ import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.SaveAlt
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -69,11 +68,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.yunx.app.ui.BackHandler
+import com.yunx.app.ui.screens.CloudOperationDialog
 import com.yunx.app.data.db.BookmarkEntity
 import com.yunx.app.data.network.SharePlatform
 import com.yunx.app.data.network.model.ShareFile
 import com.yunx.app.data.network.model.ShareSession
 import com.yunx.app.data.prefs.SettingsRepository
+import com.yunx.app.ui.components.FadeAlertDialog
 import com.yunx.app.ui.components.ScrollToTopButton
 import com.yunx.app.ui.components.rememberDownloadDirPicker
 import com.yunx.app.ui.items.MultiSelectAction
@@ -162,8 +163,14 @@ fun ShareDetailScreen(
             proceed()
         }
     }
-    // 系统返回键 → 返回上一级目录 / 根目录回输入页（而不是退出应用）
-    BackHandler { onBack() }
+    // 系统返回键：批量操作中不响应；多选先退出多选；否则返回上一级目录 / 根目录回输入页
+    BackHandler {
+        when {
+            viewModel.isBatchWorking -> Unit
+            viewModel.multiSelectMode -> viewModel.exitMultiSelect()
+            else -> onBack()
+        }
+    }
     // 文件列表滚动状态（返回顶部按钮用）
     val listState = rememberLazyListState()
     val pickDownloadDir = rememberDownloadDirPicker()
@@ -333,6 +340,7 @@ fun ShareDetailScreen(
         if (viewModel.multiSelectMode) {
             MultiSelectBar(
                 count = viewModel.selected.size,
+                busy = viewModel.isBatchWorking,
                 actions = buildList {
                     // 转存仅夸克分享支持
                     if (viewModel.canSave) {
@@ -389,7 +397,8 @@ fun ShareDetailScreen(
     // 百度 >300MB 限速提示弹窗（解析页百度分享下载，可勾选不再显示）
     if (showBaiduLimitDialog) {
         var neverShow by remember { mutableStateOf(baiduLimitDismissed) }
-        AlertDialog(
+        FadeAlertDialog(
+            visible = true,
             onDismissRequest = { showBaiduLimitDialog = false },
             title = { Text("下载大文件提示") },
             text = {
@@ -422,33 +431,13 @@ fun ShareDetailScreen(
         )
     }
 
-    // 批量处理中：加载弹窗（批量下载显示获取进度，如 "正在获取下载链接 2/5"；可中断）
-    if (viewModel.isBatchWorking) {
-        AlertDialog(
-            onDismissRequest = { },
-            confirmButton = { },
-            dismissButton = {
-                TextButton(onClick = { viewModel.cancelBatch() }) {
-                    Text("中断", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            title = { Text("批量处理中") },
-            text = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        strokeWidth = 2.dp
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = viewModel.batchProgress?.let { "正在获取下载链接 $it" }
-                            ?: "正在批量处理，请稍候…",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            }
-        )
-    }
+    // 批量处理中：统一样式进度弹窗（显示具体进度，点击「停止」后停止剩余项）
+    CloudOperationDialog(
+        operating = viewModel.isBatchWorking,
+        progress = viewModel.batchProgress ?: "正在批量处理，请稍候…",
+        onCancel = { viewModel.cancelBatch() },
+        title = "批量处理中"
+    )
 
     // 添加至收藏弹窗（当前分享链接，支持自定义标题与分类）
     if (showAddBookmark) {

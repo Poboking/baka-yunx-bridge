@@ -27,11 +27,13 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -69,10 +71,14 @@ fun SaveToCloudSheet(
     // 转存结果提示：失败走弹窗，成功走 Snackbar
     CloudMessageHandler(message, resolveViewModel::consumeSaveMessage)
 
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val savingState = rememberUpdatedState(saving)
+    val sheetState = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = { !savingState.value || it != SheetValue.Hidden }
+    )
 
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface
     ) {
@@ -118,14 +124,14 @@ fun SaveToCloudSheet(
             CrumbBar(
                 rootTitle = "根目录",
                 pathNames = (cloudState as? QuarkCloudUiState.Loaded)?.pathNames ?: emptyList(),
-                onNavigate = { cloudViewModel.navigateToLevel(it) }
+                onNavigate = { if (!saving) cloudViewModel.navigateToLevel(it) }
             )
 
             Spacer(modifier = Modifier.height(8.dp))
 
             // 返回上一级：固定在目录区上方（与网盘移动弹窗一致）
             if ((cloudState as? QuarkCloudUiState.Loaded)?.pathNames?.isNotEmpty() == true) {
-                BackToParentItem(onClick = { cloudViewModel.back() })
+                BackToParentItem(onClick = { if (!saving) cloudViewModel.back() })
                 Spacer(modifier = Modifier.height(4.dp))
             }
 
@@ -136,34 +142,14 @@ fun SaveToCloudSheet(
                 label = "quarkSaveState"
             ) { s ->
                 when (s) {
-                    is QuarkCloudUiState.Loading -> Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(200.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
-                }
+                    is QuarkCloudUiState.Loading -> CloudPickerLoading()
 
-                is QuarkCloudUiState.Error -> Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(200.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text(
-                            text = s.message,
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        TextButton(onClick = { cloudViewModel.loadRoot() }) {
-                            Text("重试")
-                        }
-                    }
-                }
+                    is QuarkCloudUiState.Error -> CloudPickerError(
+                        message = s.message,
+                        onRetry = { cloudViewModel.retry() }
+                    )
+
+
 
                 is QuarkCloudUiState.Loaded -> {
                     val dirs = s.files.filter { it.isdir }
@@ -191,7 +177,7 @@ fun SaveToCloudSheet(
                             items(dirs, key = { it.fid }) { dir ->
                                 ShareFileRow(
                                     file = dir,
-                                    onClick = { cloudViewModel.openFolder(dir) }
+                                    onClick = { if (!saving) cloudViewModel.openFolder(dir) }
                                 )
                             }
                         }
@@ -203,14 +189,14 @@ fun SaveToCloudSheet(
             Spacer(modifier = Modifier.height(20.dp))
 
             // 转存按钮
-            val currentDirName =
-                (cloudState as? QuarkCloudUiState.Loaded)?.pathNames?.lastOrNull() ?: "根目录"
+            val loaded = cloudState as? QuarkCloudUiState.Loaded
+            val currentDirName = loaded?.pathNames?.lastOrNull() ?: "根目录"
             Button(
                 onClick = {
                     val dirFid = (cloudState as? QuarkCloudUiState.Loaded)?.dirFid ?: "0"
                     resolveViewModel.saveToCloud(dirFid)
                 },
-                enabled = !saving,
+                enabled = !saving && loaded != null,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
@@ -221,6 +207,8 @@ fun SaveToCloudSheet(
                         strokeWidth = 2.dp,
                         color = MaterialTheme.colorScheme.onPrimary
                     )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("正在转存…")
                 } else {
                     Icon(
                         imageVector = Icons.Outlined.Folder,
@@ -228,7 +216,7 @@ fun SaveToCloudSheet(
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("转存到此目录（$currentDirName）")
+                    Text(if (loaded != null) "转存到此目录（$currentDirName）" else "转存到此目录")
                 }
             }
 

@@ -22,6 +22,7 @@ import com.yunx.app.data.network.model.ShareToken
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /** UC 云盘浏览 UI 状态 */
@@ -95,6 +96,8 @@ class UCCoudViewModel(
 
     private val dirStack = ArrayDeque<String>()
     private val nameStack = ArrayDeque<String>()
+    private var loadJob: Job? = null
+    private var moveJob: Job? = null
 
     // ---------- 移动目标目录浏览（独立状态） ----------
     private val _moveUiState = MutableStateFlow<UCCloudUiState>(UCCloudUiState.Loading)
@@ -110,6 +113,19 @@ class UCCoudViewModel(
         dirStack.clear()
         nameStack.clear()
         load("0", emptyList())
+    }
+
+    /** 当前是否位于子目录（错误态的「返回」据此回到上一级而不是退出网盘）。 */
+    val canGoBack: Boolean get() = nameStack.isNotEmpty()
+
+    /** 重试当前目录：保留目录层级，不因一次失败把用户退回根目录。 */
+    fun retry() {
+        load(dirStack.lastOrNull() ?: "0", nameStack.toList())
+    }
+
+    /** 重试移动目标目录浏览。 */
+    fun retryMove() {
+        moveLoad(moveDirStack.lastOrNull() ?: "0", moveNameStack.toList())
     }
 
     fun openFolder(file: ShareFile) {
@@ -211,8 +227,9 @@ class UCCoudViewModel(
     }
 
     private fun moveLoad(dirFid: String, pathNames: List<String>) {
+        moveJob?.cancel()
         _moveUiState.value = UCCloudUiState.Loading
-        viewModelScope.launch {
+        moveJob = viewModelScope.launch {
             val cookie = cookieProvider()
             if (cookie.isNullOrBlank()) {
                 _moveUiState.value = UCCloudUiState.Error("请先登录 UC 网盘")
@@ -368,7 +385,7 @@ class UCCoudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     actionFile = null
                     return@launch
                 }
@@ -634,7 +651,7 @@ class UCCoudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断批量下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     exitMultiSelect()
                     return@launch
                 }
@@ -765,15 +782,18 @@ class UCCoudViewModel(
 
     /** 下拉刷新当前目录 */
     fun refresh() {
+        if (refreshing) return
         val current = uiState.value
         if (current !is UCCloudUiState.Loaded) {
-            loadRoot()
+            retry()
             return
         }
         refreshing = true
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             val cookie = cookieProvider()
             if (cookie.isNullOrBlank()) {
+                cloudMessage = "请先登录 UC 网盘"
                 refreshing = false
                 return@launch
             }
@@ -798,8 +818,9 @@ class UCCoudViewModel(
     }
 
     private fun load(dirFid: String, pathNames: List<String>) {
+        loadJob?.cancel()
         _uiState.value = UCCloudUiState.Loading
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             val cookie = cookieProvider()
             if (cookie.isNullOrBlank()) {
                 _uiState.value = UCCloudUiState.Error("请先登录 UC 网盘")

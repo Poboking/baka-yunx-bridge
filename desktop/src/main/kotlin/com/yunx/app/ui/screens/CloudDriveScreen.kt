@@ -87,8 +87,13 @@ fun CloudDriveScreen(
     val state by viewModel.uiState.collectAsState()
     // 系统返回键 → 子目录返回上一级，根目录返回账号列表（对齐解析页返回行为）
     BackHandler {
-        val s = state
-        if (s is QuarkCloudUiState.Loaded && s.pathNames.isNotEmpty()) viewModel.back() else onExit()
+        // 返回顺序：操作中不响应；多选先退出多选；子目录（含加载失败）回上一级；根目录退出
+        when {
+            viewModel.isOperating -> Unit
+            viewModel.multiSelectMode -> viewModel.exitMultiSelect()
+            viewModel.canGoBack -> viewModel.back()
+            else -> onExit()
+        }
     }
     // 文件列表滚动状态（返回顶部按钮用）
     val listState = rememberLazyListState()
@@ -135,32 +140,14 @@ fun CloudDriveScreen(
             label = "cloudState"
         ) { s ->
             when (s) {
-            is QuarkCloudUiState.Loading -> Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator()
-            }
+            is QuarkCloudUiState.Loading -> CloudListLoading()
 
-            is QuarkCloudUiState.Error -> Box(
-                modifier = Modifier.fillMaxSize(),
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = s.message,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.padding(horizontal = 32.dp)
-                    )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        OutlinedButton(onClick = onExit) { Text("返回") }
-                        TextButton(onClick = { viewModel.loadRoot() }) { Text("重试") }
-                    }
-                }
-            }
+            is QuarkCloudUiState.Error -> CloudListError(
+                message = s.message,
+                onBack = { if (viewModel.canGoBack) viewModel.back() else onExit() },
+                onRetry = { viewModel.retry() }
+            )
+
 
             is QuarkCloudUiState.Loaded -> Box(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
@@ -210,7 +197,7 @@ fun CloudDriveScreen(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "共 ${s.files.size} 项",
+                                    text = if (viewModel.refreshing) "正在刷新…" else "共 ${s.files.size} 项",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -223,9 +210,7 @@ fun CloudDriveScreen(
                                     tint = MaterialTheme.colorScheme.primary
                                 )
                             }
-                            IconButton(onClick = { viewModel.refresh() }) {
-                                Icon(imageVector = Icons.Outlined.Refresh, contentDescription = "刷新")
-                            }
+                            CloudRefreshButton(refreshing = viewModel.refreshing, onRefresh = { viewModel.refresh() })
                         }
                     }
                     // 可点击面包屑（多选模式下隐藏）
@@ -358,22 +343,13 @@ fun CloudDriveScreen(
 
     // 批量删除二次确认（底部栏点删除直接弹确认）
     if (showDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            title = { Text("删除文件") },
-            text = { Text("确定要删除选中的 ${viewModel.selected.size} 项吗？删除后将移入回收站。") },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showDeleteConfirm = false
-                        viewModel.deleteSelected()
-                    }
-                ) {
-                    Text("删除", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") }
+        CloudDeleteConfirmDialog(
+            visible = true,
+            targetLabel = "选中的 ${viewModel.selected.size} 项",
+            onDismiss = { showDeleteConfirm = false },
+            onConfirm = {
+                showDeleteConfirm = false
+                viewModel.deleteSelected()
             }
         )
     }
@@ -389,30 +365,10 @@ fun CloudDriveScreen(
         )
     }
 
-    // 操作执行中：加载弹窗（下载取链/分享/移动/删除；下载文件夹显示进度）
-    if (viewModel.isOperating) {
-        AlertDialog(
-            onDismissRequest = { },
-            confirmButton = { },
-            dismissButton = {
-                TextButton(onClick = { viewModel.cancelDownload() }) {
-                    Text("中断", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            title = { Text("处理中") },
-            text = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        strokeWidth = 2.dp
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = viewModel.folderProgress ?: "正在处理，请稍候…",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            }
-        )
-    }
+    // 操作进行中：下载/分享/移动/删除等（仅批量/文件夹下载提供可用的「停止」）
+    CloudOperationDialog(
+        operating = viewModel.isOperating,
+        progress = viewModel.folderProgress,
+        onCancel = { viewModel.cancelDownload() }
+    )
 }

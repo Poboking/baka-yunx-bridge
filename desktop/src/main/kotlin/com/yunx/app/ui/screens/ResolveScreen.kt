@@ -40,7 +40,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,6 +78,7 @@ import com.yunx.app.data.network.video.VideoLinkParser
 import com.yunx.app.data.network.SharePlatform
 import com.yunx.app.data.network.model.ShareFile
 import com.yunx.app.ui.SnackbarController
+import com.yunx.app.data.download.CloudFailureKind
 import com.yunx.app.data.download.CloudIssue
 import com.yunx.app.data.download.CloudIssueClassifier
 import com.yunx.app.ui.components.CloudIssueDialog
@@ -451,26 +451,13 @@ fun ResolveScreen(
     }
 
     // 获取下载直链加载弹窗（转存/取链需要时间，避免无反馈）
-    if (viewModel.isFetchingDownloadLink) {
-        AlertDialog(
-            onDismissRequest = { },
-            confirmButton = { },
-            title = { Text("获取下载链接") },
-            text = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        strokeWidth = 2.dp
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Text(
-                        text = "正在获取下载链接，请稍候…",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-            }
-        )
-    }
+    CloudOperationDialog(
+        operating = viewModel.isFetchingDownloadLink,
+        progress = "正在获取下载链接，请稍候…",
+        onCancel = {},
+        title = "获取下载链接",
+        stoppable = false
+    )
 
     // 下载直链弹窗
     downloadLink?.let { link ->
@@ -500,11 +487,24 @@ fun ResolveScreen(
         onClear = { viewModel.clearLinkHistory() }
     )
 
+    val errorAlert = viewModel.errorAlert
+    val canRetryResolve = issueDialog == null && link.isNotBlank() &&
+        (errorAlert?.kind == CloudFailureKind.NETWORK || errorAlert?.kind == CloudFailureKind.GENERIC)
     CloudIssueDialog(
-        issue = issueDialog ?: viewModel.errorAlert,
+        issue = issueDialog ?: errorAlert,
         onDismiss = {
             issueDialog = null
             viewModel.dismissErrorAlert()
+        },
+        confirmLabel = if (canRetryResolve) "重试" else "知道了",
+        onConfirm = if (canRetryResolve) {
+            {
+                issueDialog = null
+                viewModel.dismissErrorAlert()
+                resolveLink(link, pwd.ifBlank { null })
+            }
+        } else {
+            null
         }
     )
 }
@@ -770,7 +770,7 @@ private fun LoadingContent() {
             CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 3.dp)
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "加载中…",
+                text = "正在加载分享内容…",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

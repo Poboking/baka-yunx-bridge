@@ -19,6 +19,7 @@ import com.yunx.app.data.network.model.ShareInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /** 夸克云盘浏览 UI 状态 */
@@ -92,6 +93,8 @@ class QuarkCloudViewModel(
     private val dirStack = ArrayDeque<String>()
     /** 目录名栈（与 dirStack 一一对应） */
     private val nameStack = ArrayDeque<String>()
+    private var loadJob: Job? = null
+    private var moveJob: Job? = null
 
     // ---------- 移动目标目录浏览（独立状态，避免影响主列表） ----------
 
@@ -132,8 +135,9 @@ class QuarkCloudViewModel(
     }
 
     private fun moveLoad(dirFid: String, pathNames: List<String>) {
+        moveJob?.cancel()
         _moveUiState.value = QuarkCloudUiState.Loading
-        viewModelScope.launch {
+        moveJob = viewModelScope.launch {
             val cookie = cookieProvider()
             if (cookie.isNullOrBlank()) {
                 _moveUiState.value = QuarkCloudUiState.Error("请先登录夸克网盘")
@@ -156,6 +160,19 @@ class QuarkCloudViewModel(
         dirStack.clear()
         nameStack.clear()
         load("0", emptyList())
+    }
+
+    /** 当前是否位于子目录（错误态的「返回」据此回到上一级而不是退出网盘）。 */
+    val canGoBack: Boolean get() = nameStack.isNotEmpty()
+
+    /** 重试当前目录：保留目录层级，不因一次失败把用户退回根目录。 */
+    fun retry() {
+        load(dirStack.lastOrNull() ?: "0", nameStack.toList())
+    }
+
+    /** 重试移动目标目录浏览。 */
+    fun retryMove() {
+        moveLoad(moveDirStack.lastOrNull() ?: "0", moveNameStack.toList())
     }
 
     /** 进入文件夹 */
@@ -310,7 +327,7 @@ class QuarkCloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     actionFile = null
                     return@launch
                 }
@@ -601,7 +618,7 @@ class QuarkCloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断批量下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     exitMultiSelect()
                     return@launch
                 }
@@ -708,15 +725,18 @@ class QuarkCloudViewModel(
 
     /** 下拉刷新当前目录（不切 Loading 遮罩，完成后更新列表） */
     fun refresh() {
+        if (refreshing) return
         val current = uiState.value
         if (current !is QuarkCloudUiState.Loaded) {
-            loadRoot()
+            retry()
             return
         }
         refreshing = true
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             val cookie = cookieProvider()
             if (cookie.isNullOrBlank()) {
+                cloudMessage = "请先登录夸克网盘"
                 refreshing = false
                 return@launch
             }
@@ -741,8 +761,9 @@ class QuarkCloudViewModel(
     }
 
     private fun load(dirFid: String, pathNames: List<String>) {
+        loadJob?.cancel()
         _uiState.value = QuarkCloudUiState.Loading
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             val cookie = cookieProvider()
             if (cookie.isNullOrBlank()) {
                 _uiState.value = QuarkCloudUiState.Error("请先登录夸克网盘")

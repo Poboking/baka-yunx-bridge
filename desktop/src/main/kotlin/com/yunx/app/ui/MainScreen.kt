@@ -1474,7 +1474,10 @@ fun MainScreen(
         DownloadShutdownDialog(downloadViewModel)
 
         // 网盘下载失败（直链失效/资源被删/登录过期/限流等）：全局弹窗，不依赖当前所在页面
-        CloudFailureAlertsDialog(downloadViewModel)
+        CloudFailureAlertsDialog(
+            downloadViewModel,
+            onViewDownloads = { currentTab = MainTab.Download }
+        )
 
         // 首次下载百度网盘资源时的风控提示（仅一次）
         BaiduRiskNoticeDialog(downloadViewModel)

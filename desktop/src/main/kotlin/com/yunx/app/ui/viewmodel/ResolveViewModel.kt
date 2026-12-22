@@ -452,6 +452,7 @@ class ResolveViewModel(
         viewModelScope.launch {
             isBatchWorking = true
             batchCancelRequested = false
+            batchProgress = "正在准备转存…"
             try {
                 val credential = currentCredential()
                 if (credential.isNullOrBlank()) {
@@ -471,13 +472,16 @@ class ResolveViewModel(
                     downloadError = e.message ?: "剩余空间不足"
                     return@launch
                 }
+                var saveIndex = 0
                 for (file in files) {
-                    // 用户点击「中断」：停止剩余项，已转存的不回滚
+                    // 用户点击「停止」：停止剩余项，已转存的不回滚
                     if (batchCancelRequested) {
                         interrupted = true
-                        downloadError = "已中断批量转存"
+                        downloadError = "已停止，已转存的内容不受影响"
                         break
                     }
+                    saveIndex++
+                    batchProgress = "正在转存 $saveIndex/${files.size}"
                     runCatching {
                         when (currentPlatform) {
                             SharePlatform.XUNLEI -> {
@@ -535,6 +539,7 @@ class ResolveViewModel(
                 exitMultiSelect()
             } finally {
                 isBatchWorking = false
+                batchProgress = null
                 batchCancelRequested = false
             }
         }
@@ -637,11 +642,11 @@ class ResolveViewModel(
                     // 用户点击「中断」：停止剩余项，已入队的任务保留下载
                     if (batchCancelRequested) {
                         interrupted = true
-                        downloadError = "已中断批量下载"
+                        downloadError = "已停止，已加入的任务会继续下载"
                         break
                     }
                     val (file, relPath) = task
-                    batchProgress = "${index + 1}/${tasks.size}"
+                    batchProgress = "正在获取下载链接 ${index + 1}/${tasks.size}"
                     // 本次文件用哪个账号：按文件序号轮换（取链与下载始终用同一份凭证）
                     val fileCred = if (credentialPool.isEmpty()) {
                         quarkCred
@@ -1541,10 +1546,10 @@ class ResolveViewModel(
                 var okCount = 0
                 for ((index, t) in tasks.withIndex()) {
                     if (batchCancelRequested) {
-                        downloadError = "已中断批量下载"
+                        downloadError = "已停止，已加入的任务会继续下载"
                         break
                     }
-                    batchProgress = "${index + 1}/${tasks.size}"
+                    batchProgress = "正在加入下载 ${index + 1}/${tasks.size}"
                     runCatching {
                         downloadManager.enqueue(
                             url = UpdateChecker.mirrorUrl(t.first, prefix),

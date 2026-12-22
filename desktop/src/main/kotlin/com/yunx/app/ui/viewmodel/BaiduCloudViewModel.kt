@@ -21,6 +21,7 @@ import com.yunx.app.data.network.model.ShareInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /** 百度网盘云盘浏览 UI 状态 */
@@ -82,6 +83,8 @@ class BaiduCloudViewModel(
 
     private val dirStack = ArrayDeque<String>()
     private val nameStack = ArrayDeque<String>()
+    private var loadJob: Job? = null
+    private var moveJob: Job? = null
 
     private val _moveUiState = MutableStateFlow<BaiduCloudUiState>(BaiduCloudUiState.Loading)
     val moveUiState: StateFlow<BaiduCloudUiState> = _moveUiState.asStateFlow()
@@ -101,6 +104,19 @@ class BaiduCloudViewModel(
         dirStack.clear()
         nameStack.clear()
         load("/", emptyList())
+    }
+
+    /** 当前是否位于子目录（错误态的「返回」据此回到上一级而不是退出网盘）。 */
+    val canGoBack: Boolean get() = nameStack.isNotEmpty()
+
+    /** 重试当前目录：保留目录层级，不因一次失败把用户退回根目录。 */
+    fun retry() {
+        load(dirStack.lastOrNull() ?: "/", nameStack.toList())
+    }
+
+    /** 重试移动目标目录浏览。 */
+    fun retryMove() {
+        moveLoad(moveDirStack.lastOrNull() ?: "/", moveNameStack.toList())
     }
 
     fun openFolder(file: ShareFile) {
@@ -208,8 +224,9 @@ class BaiduCloudViewModel(
     }
 
     private fun moveLoad(dirPath: String, pathNames: List<String>) {
+        moveJob?.cancel()
         _moveUiState.value = BaiduCloudUiState.Loading
-        viewModelScope.launch {
+        moveJob = viewModelScope.launch {
             try {
                 val files = api.listCloudFiles(dirPath, cookie()) ?: emptyList()
                 _moveUiState.value = BaiduCloudUiState.Loaded(files, pathNames, dirPath)
@@ -282,7 +299,7 @@ class BaiduCloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     actionFile = null
                     return@launch
                 }
@@ -542,7 +559,7 @@ class BaiduCloudViewModel(
                     }
                 }
                 if (downloadCancelRequested) {
-                    cloudMessage = "已中断批量下载"
+                    cloudMessage = "已停止，已加入的任务会继续下载"
                     exitMultiSelect()
                     return@launch
                 }
@@ -631,13 +648,18 @@ class BaiduCloudViewModel(
      * Loading 态直接忽略，避免叠加并发加载。
      */
     fun refresh() {
+        if (refreshing) return
         val current = uiState.value
         if (current is BaiduCloudUiState.Loading) return
-        // Loaded → 取其 dirPath/pathNames；Error/Loading → 退回根目录字段
-        val dirPath = (current as? BaiduCloudUiState.Loaded)?.dirPath ?: "/"
-        val pathNames = (current as? BaiduCloudUiState.Loaded)?.pathNames ?: emptyList()
+        if (current !is BaiduCloudUiState.Loaded) {
+            retry()
+            return
+        }
+        val dirPath = current.dirPath
+        val pathNames = current.pathNames
         refreshing = true
-        viewModelScope.launch {
+        loadJob?.cancel()
+        loadJob = viewModelScope.launch {
             try {
                 val files = api.listCloudFiles(dirPath, cookie())
                 _uiState.value = BaiduCloudUiState.Loaded(files, pathNames, dirPath)
@@ -663,8 +685,9 @@ class BaiduCloudViewModel(
      * 对齐 fork 的容错策略，应对偶发的 errno=-6/限流瞬时抖动。
      */
     private fun load(dirPath: String, pathNames: List<String>) {
+        loadJob?.cancel()
         _uiState.value = BaiduCloudUiState.Loading
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             var lastError: Exception? = null
             repeat(2) { attempt ->
                 try {

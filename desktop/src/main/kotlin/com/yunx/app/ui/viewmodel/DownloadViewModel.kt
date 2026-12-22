@@ -72,6 +72,13 @@ class DownloadViewModel(private val manager: DownloadManager) : ViewModel() {
         _cloudFailureAlerts.value = emptyList()
     }
 
+    /** 失败弹窗里的就地重试：仅瞬时错误会调用；失败时 redownload 会再次发布对应弹窗。 */
+    fun retryCloudAlert(taskId: Long) {
+        val task = tasks.value.firstOrNull { it.id == taskId } ?: return
+        _cloudFailureAlerts.value = emptyList()
+        redownload(task)
+    }
+
     private fun publishCloudFailure(task: DownloadTaskEntity, issue: CloudIssue? = null) {
         val resolved = issue ?: CloudIssueClassifier.classify(task.errorMsg, task.platform)
         val alert = CloudDownloadAlert(
